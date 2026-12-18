@@ -678,8 +678,15 @@ class GlassPill(QWidget):
         self.set_state("confirm", pinned=True)
 
     def _on_brain_done(self, summary: str) -> None:
+        from engine.safety import is_halted
+
         self._history.insert(0, summary)
         self._hist_label.setText(self._format_history())
+        if is_halted():
+            self._thought_cloud.hide()
+            self._cursor.return_to_notch()
+            self.set_state("idle", pinned=False)
+            return
         self._act_label.setText(summary)
         if self._app_settings.speak_replies:
             speak_async(summary)
@@ -748,6 +755,9 @@ class GlassPill(QWidget):
         trigger_halt()
         self._always_on_voice = False
         self._always_btn.setText("Always: OFF")
+        self._confirm_approved = False
+        if self._confirm_event is not None:
+            self._confirm_event.set()
         self._voice.stop()
         self._thought_cloud.hide()
         self._cursor.return_to_notch()

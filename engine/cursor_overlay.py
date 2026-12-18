@@ -35,7 +35,7 @@ class GhostCursorOverlay(QWidget):
 
         self._home = QPointF(self._sw / 2.0, 14.0)
         self._pos = QPointF(self._home)
-        self._trail: Deque[QPointF] = deque(maxlen=14)
+        self._trail: Deque[QPointF] = deque(maxlen=22)
         self._active = False
         self._returning = False
         self._pulse = 0.0
@@ -43,12 +43,12 @@ class GhostCursorOverlay(QWidget):
         self._guide_label: str = ""
 
         self._anim = QPropertyAnimation(self, b"cursorPos", self)
-        self._anim.setDuration(420)
+        self._anim.setDuration(480)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.finished.connect(self._on_anim_finished)
 
         self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(30)
+        self._pulse_timer.setInterval(55)
         self._pulse_timer.timeout.connect(self._tick_pulse)
 
     def _get_cursor_pos(self) -> QPointF:
@@ -56,7 +56,7 @@ class GhostCursorOverlay(QWidget):
 
     def _set_cursor_pos(self, pt: QPointF) -> None:
         if not self._trail or (
-            math.hypot(pt.x() - self._trail[-1].x(), pt.y() - self._trail[-1].y()) >= 12.0
+            math.hypot(pt.x() - self._trail[-1].x(), pt.y() - self._trail[-1].y()) >= 8.0
         ):
             self._trail.append(QPointF(pt))
         self._pos = pt
@@ -135,13 +135,13 @@ class GhostCursorOverlay(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 1. Dotted fading trail behind the droplet
+        # 1. Dotted fading blue trail behind the pointer
         trail_list = list(self._trail)
         total = len(trail_list)
         for idx, pt in enumerate(trail_list):
             t = (idx + 1) / max(1, total)
-            radius = 1.6 + t * 2.8
-            alpha = int(t * 175)
+            radius = 2.4 + t * 3.8
+            alpha = int(t * 230)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(56, 189, 248, alpha))
             painter.drawEllipse(pt, radius, radius)
@@ -179,31 +179,36 @@ class GhostCursorOverlay(QWidget):
             painter.setPen(QPen(QColor(56, 189, 248, alpha), 1.8))
             painter.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
 
-        # 3. Glossy Liquid Glass droplet pointer (tip at cx, cy)
-        drop = QPainterPath()
-        drop.moveTo(cx, cy)
-        drop.cubicTo(cx + 12.0, cy + 1.0, cx + 24.0, cy + 8.0, cx + 21.0, cy + 19.0)
-        drop.cubicTo(cx + 18.0, cy + 26.0, cx + 9.0, cy + 25.0, cx + 4.0, cy + 17.0)
-        drop.cubicTo(cx + 1.0, cy + 11.0, cx + 0.5, cy + 5.0, cx, cy)
-        drop.closeSubpath()
+        # 3. Rounded 3D-beveled coral-glass pointer (matching reference, tip at cx, cy)
+        ptr = QPainterPath()
+        ptr.moveTo(cx + 1.5, cy + 1.5)
+        ptr.cubicTo(cx + 9.0, cy + 3.0, cx + 19.0, cy + 8.0, cx + 21.0, cy + 11.5)
+        ptr.cubicTo(cx + 22.5, cy + 14.5, cx + 19.5, cy + 17.5, cx + 15.5, cy + 17.0)
+        ptr.cubicTo(cx + 12.0, cy + 16.5, cx + 11.5, cy + 19.5, cx + 9.5, cy + 22.0)
+        ptr.cubicTo(cx + 6.5, cy + 25.0, cx + 2.0, cy + 23.5, cx + 1.5, cy + 18.0)
+        ptr.cubicTo(cx + 1.0, cy + 12.0, cx + 0.5, cy + 5.0, cx + 1.5, cy + 1.5)
+        ptr.closeSubpath()
 
-        # Soft halo
-        painter.setPen(QPen(QColor(56, 189, 248, 70), 5.0))
-        painter.drawPath(drop)
+        # Soft outer blue halo
+        painter.setPen(QPen(QColor(56, 189, 248, 95), 5.0))
+        painter.drawPath(ptr)
 
-        # Dark-cyan frosted glass fill + crisp white rim
-        grad = QLinearGradient(cx, cy, cx + 21.0, cy + 22.0)
-        grad.setColorAt(0.0, QColor(56, 189, 248, 245))
-        grad.setColorAt(1.0, QColor(18, 24, 38, 245))
-        painter.setBrush(grad)
-        painter.setPen(QPen(QColor(255, 255, 255, 240), 2.0))
-        painter.drawPath(drop)
+        # 3D beveled blue-glass body + crisp deep-blue rim
+        bevel = QLinearGradient(cx, cy, cx + 20.0, cy + 22.0)
+        bevel.setColorAt(0.0, QColor(186, 230, 253, 245))
+        bevel.setColorAt(0.55, QColor(56, 189, 248, 245))
+        bevel.setColorAt(1.0, QColor(2, 132, 199, 245))
+        painter.setBrush(bevel)
+        painter.setPen(QPen(QColor(255, 255, 255, 235), 1.8))
+        painter.drawPath(ptr)
 
-        # Specular glass highlight inside droplet
-        painter.save()
-        painter.translate(cx + 12.0, cy + 12.0)
-        painter.rotate(-35.0)
+        # Frosted inner face highlight
+        inner = QPainterPath()
+        inner.moveTo(cx + 4.2, cy + 4.2)
+        inner.cubicTo(cx + 10.0, cy + 5.8, cx + 16.2, cy + 9.2, cx + 17.2, cy + 11.8)
+        inner.cubicTo(cx + 14.0, cy + 13.5, cx + 10.2, cy + 14.2, cx + 7.5, cy + 18.2)
+        inner.cubicTo(cx + 5.2, cy + 19.5, cx + 4.0, cy + 16.5, cx + 4.2, cy + 4.2)
+        inner.closeSubpath()
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 110))
-        painter.drawEllipse(QPointF(0.0, 0.0), 3.6, 2.0)
-        painter.restore()
+        painter.setBrush(QColor(240, 249, 255, 190))
+        painter.drawPath(inner)

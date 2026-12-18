@@ -99,7 +99,7 @@ class GlobalHotkeyListener:
             return
 
         if k == "esc":
-            if now - self._last_esc_ts <= 0.45:
+            if now - self._last_esc_ts <= 0.65:
                 self._last_esc_ts = 0.0
                 self._on_kill()
             else:

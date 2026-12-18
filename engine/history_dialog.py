@@ -5,9 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -228,7 +229,7 @@ class HistoryDialog(QDialog):
         actions.addWidget(replay_btn)
 
         copy_btn = QPushButton("Copy Log")
-        copy_btn.clicked.connect(lambda: self._copy_log(task))
+        copy_btn.clicked.connect(lambda: self._copy_log(task, copy_btn))
         actions.addWidget(copy_btn)
         actions.addStretch(1)
         self.detail_lay.addLayout(actions)
@@ -243,11 +244,22 @@ class HistoryDialog(QDialog):
             elif item.layout():
                 HistoryDialog._clear_layout(item.layout())
 
-    def _copy_log(self, task: TaskRecord) -> None:
-        text = "\n".join(f"{s.line}\t{s.text}\t{s.total_ms:.0f} ms" for s in task.steps)
-        cb = QGuiApplication.clipboard()
+    def _copy_log(self, task: TaskRecord, btn: QPushButton | None = None) -> None:
+        lines = [
+            f"Task: {task.title}",
+            f"State: {task.state} | Mode: {task.mode} | Duration: {task.duration:.2f} s",
+        ]
+        if task.notes:
+            lines.append("Notes: " + " | ".join(task.notes))
+        for s in task.steps:
+            lines.append(f"- {s.line} -> {s.text} ({s.total_ms:.0f} ms)")
+        text = "\n".join(lines)
+        cb = QApplication.clipboard() or QGuiApplication.clipboard()
         if cb:
             cb.setText(text)
+            if btn is not None:
+                btn.setText("✓ Copied!")
+                QTimer.singleShot(1500, lambda: btn.setText("Copy Log"))
 
     def _apply_theme(self) -> None:
         self.setStyleSheet(

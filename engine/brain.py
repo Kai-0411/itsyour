@@ -199,6 +199,16 @@ def _effective_mode(settings: AppSettings) -> str:
     return m if m in ("dry-run", "guide", "background", "drive") else "dry-run"
 
 
+def _sleep_or_halt(seconds: float) -> bool:
+    """Sleep in 50ms slices; returns True if halted early by Esc×2."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if is_halted():
+            return True
+        time.sleep(0.05)
+    return is_halted()
+
+
 def _find_guide_icon_pos(needle: str) -> Optional[tuple[int, int, str]]:
     try:
         import uiautomation as auto
@@ -269,11 +279,12 @@ def run_goal_loop(
         if eff_mode in ("dry-run", "guide") and re.match(r"^(open|launch|start|focus)\s+", clean_goal, re.IGNORECASE):
             on_status(f"[{eff_mode}] {clean_goal}")
             if eff_mode == "guide" and on_guide is not None:
-                app_word = re.sub(r"^(open|launch|start|focus)\s+", "", clean_goal, flags=re.IGNORECASE).strip(" .?!")
+                app_word = re.sub(r"^(open|launch|start|focus)\s+", "", clean_goal, flags=re.IGNORECASE).strip(" .,?!;:")
                 hit = _find_guide_icon_pos(app_word)
                 if hit:
                     on_guide(hit[0], hit[1], f"Step 1: {hit[2]}")
-                    time.sleep(2.2)
+                    if _sleep_or_halt(2.2):
+                        return "Stopped by Esc×2"
             if task_record is not None:
                 task_record.steps.append(
                     StepRecord(id=uuid.uuid4().hex, line=f"[{eff_mode}] {clean_goal}", text="highlighted" if eff_mode == "guide" else "simulated (no input)", ok=True, act=1.0)
@@ -311,6 +322,8 @@ def run_goal_loop(
 
         t_think0 = time.perf_counter()
         step = _ask_model(settings, vault, prompt_text, image_b64=pending_img)
+        if is_halted():
+            return "Stopped by Esc×2"
         think_ms = round((time.perf_counter() - t_think0) * 1000, 1)
         pending_img = None
         action = str(step.get("action") or "done").lower()
@@ -328,11 +341,12 @@ def run_goal_loop(
             if eff_mode in ("dry-run", "guide"):
                 on_status(f"[{eff_mode}] Step {round_idx}: {cmd}")
                 if eff_mode == "guide" and on_guide is not None:
-                    app_word = re.sub(r"^(open|launch|start|focus)\s+", "", cmd, flags=re.IGNORECASE).strip(" .?!")
+                    app_word = re.sub(r"^(open|launch|start|focus)\s+", "", cmd, flags=re.IGNORECASE).strip(" .,?!;:")
                     hit = _find_guide_icon_pos(app_word)
                     if hit:
                         on_guide(hit[0], hit[1], f"Step {round_idx}: {hit[2]}")
-                        time.sleep(1.8)
+                        if _sleep_or_halt(1.8):
+                            return "Stopped by Esc×2"
                 steps_done.append(f"{eff_mode}:route:{cmd}")
                 if task_record is not None:
                     task_record.steps.append(
@@ -419,7 +433,8 @@ def run_goal_loop(
                     on_guide(int(info.center[0]), int(info.center[1]), label)
                 else:
                     on_cursor(int(info.center[0]), int(info.center[1]))
-                time.sleep(1.6)
+                if _sleep_or_halt(1.6):
+                    return "Stopped by Esc×2"
             steps_done.append(f"guide:{action}({el_int or val})")
             if task_record is not None:
                 task_record.steps.append(
