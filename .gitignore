@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+itsyour-ui/node_modules/
+itsyour-ui/dist/
+itsyour-ui/src-tauri/target/
+*.dpapi
+settings.json
+history.json
+.env
