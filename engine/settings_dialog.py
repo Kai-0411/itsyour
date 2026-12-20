@@ -60,6 +60,79 @@ def _list_running_apps() -> list[str]:
         return []
 
 
+MODEL_PRESETS: dict[str, list[tuple[str, str]]] = {
+    "Gemini": [
+        ("gemini-3.6-flash", "gemini-3.6-flash  [Free/Paid Key · Best Agentic]"),
+        ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite  [Free/Paid Key · Fastest]"),
+        ("gemini-3.1-pro-preview", "gemini-3.1-pro-preview  [Paid Key · Complex Tasks]"),
+        ("gemini-3.5-flash", "gemini-3.5-flash  [Free/Paid Key · Balanced]"),
+    ],
+    "OpenRouter": [
+        ("google/gemini-3.1-flash-lite", "google/gemini-3.1-flash-lite  [OpenRouter Key]"),
+        ("anthropic/claude-haiku-5.5", "anthropic/claude-haiku-5.5  [Paid · OpenRouter Key]"),
+        ("deepseek/deepseek-chat:free", "deepseek/deepseek-chat:free  [Free Tier · OpenRouter]"),
+        ("meta-llama/llama-3.3-70b-instruct:free", "llama-3.3-70b-instruct:free  [Free Tier · OpenRouter]"),
+    ],
+    "OpenAI": [
+        ("gpt-4o-mini", "gpt-4o-mini  [Paid · OpenAI API Key]"),
+        ("gpt-4o", "gpt-4o  [Paid · OpenAI API Key]"),
+        ("gpt-6-luna", "gpt-6-luna  [Paid · OpenAI API Key]"),
+    ],
+    "Anthropic": [
+        ("claude-haiku-5-5", "claude-haiku-5-5  [Paid · Anthropic Key]"),
+        ("claude-sonnet-4-5", "claude-sonnet-4-5  [Paid · Anthropic Key]"),
+    ],
+    "DeepSeek": [
+        ("deepseek-flash", "deepseek-flash  [Paid · DeepSeek Key]"),
+        ("deepseek-chat", "deepseek-chat  [Paid · DeepSeek Key]"),
+    ],
+    "Ollama": [
+        ("qwen2.5vl:7b", "qwen2.5vl:7b  [Free · Local Offline Vision]"),
+        ("llama3.2:3b", "llama3.2:3b  [Free · Local Offline Fast]"),
+        ("qwen2.5:7b", "qwen2.5:7b  [Free · Local Offline]"),
+    ],
+    "LM Studio": [
+        ("default", "default  [Free · Local LM Studio Server]"),
+    ],
+    "Antigravity MCP": [
+        ("mcp-local", "mcp-local  [Uses Active Antigravity Session]"),
+    ],
+    "AGY CLI": [
+        ("agy", "agy  [Subscription CLI · Needs 'agy' Installed]"),
+    ],
+    "Claude CLI": [
+        ("claude", "claude  [Subscription CLI · Needs 'claude' Installed]"),
+    ],
+}
+
+
+def _populate_model_combo(combo: QComboBox, provider_name: str, selected_model: str = "") -> None:
+    combo.clear()
+    presets = MODEL_PRESETS.get(provider_name, [])
+    target = (selected_model or "").strip()
+    matched_idx = -1
+    for idx, (mid, label) in enumerate(presets):
+        combo.addItem(label, mid)
+        if mid == target:
+            matched_idx = idx
+    if matched_idx >= 0:
+        combo.setCurrentIndex(matched_idx)
+    elif target:
+        combo.setCurrentText(target)
+    elif presets:
+        combo.setCurrentIndex(0)
+
+
+def _selected_model_id(combo: QComboBox) -> str:
+    txt = combo.currentText().strip()
+    idx = combo.findText(txt)
+    if idx >= 0:
+        data = combo.itemData(idx)
+        if data:
+            return str(data).strip()
+    return txt.split("  [", 1)[0].strip()
+
+
 class SettingsDialog(QDialog):
     """Multi-pane ItsYour settings + Windows DPAPI API key manager."""
 
@@ -232,9 +305,28 @@ class SettingsDialog(QDialog):
         self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
         form.addRow("Provider", self.provider_combo)
 
-        self.model_edit = QLineEdit()
-        self.model_edit.editingFinished.connect(self._emit_settings)
-        form.addRow("Model ID", self.model_edit)
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model_combo.currentTextChanged.connect(self._emit_settings)
+        form.addRow("Light (Fast) Model", self.model_combo)
+
+        self.strong_model_combo = QComboBox()
+        self.strong_model_combo.setEditable(True)
+        self.strong_model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.strong_model_combo.addItems([
+            "auto",
+            "gemini-3.5-flash",
+            "gemini-3.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "google/gemini-2.5-flash",
+            "gpt-4o",
+            "claude-sonnet-4-5",
+            "sonnet",
+        ])
+        self.strong_model_combo.currentTextChanged.connect(self._emit_settings)
+        form.addRow("Strong Model (Dual-Brain)", self.strong_model_combo)
 
         self.ptt_stt_combo = QComboBox()
         self.ptt_stt_combo.setEditable(True)
@@ -424,7 +516,10 @@ class SettingsDialog(QDialog):
             self.brain_url_edit.setText(s.brain_url)
             self.auto_brain_cb.setChecked(s.auto_start_brain)
             self.provider_combo.setCurrentText(s.provider)
-            self.model_edit.setText(s.model)
+            _populate_model_combo(self.model_combo, s.provider, s.model)
+            self.strong_model_combo.setCurrentText(s.strong_model or "auto")
+            self._saved_live_vision = bool(getattr(s, "live_vision", False))
+            self._saved_stream_vision = bool(getattr(s, "stream_vision", False))
             self.ptt_stt_combo.setCurrentText(s.stt_model)
             self.live_provider_edit.setText(s.live_provider)
             self.decider_combo.setCurrentText(s.decider)
@@ -459,7 +554,8 @@ class SettingsDialog(QDialog):
             brain_url=self.brain_url_edit.text().strip(),
             auto_start_brain=self.auto_brain_cb.isChecked(),
             provider=self.provider_combo.currentText(),
-            model=self.model_edit.text().strip(),
+            model=_selected_model_id(self.model_combo),
+            strong_model=self.strong_model_combo.currentText().strip() or "auto",
             live_provider=self.live_provider_edit.text().strip(),
             decider=self.decider_combo.currentText().strip(),
             drive_consent=self.drive_consent_cb.isChecked(),
@@ -471,6 +567,8 @@ class SettingsDialog(QDialog):
             drawing_on=self.drawing_on_cb.isChecked(),
             drawings_visible=self.drawings_visible_cb.isChecked(),
             let_model_see_itsyour=self.see_itsyour_cb.isChecked(),
+            live_vision=bool(getattr(self, "_saved_live_vision", False)),
+            stream_vision=bool(getattr(self, "_saved_stream_vision", False)),
             cursor_speed=self.cursor_speed_combo.currentText(),
             capture_mode=self.capture_mode_combo.currentData() or "screen",
             private_app=self.private_app_combo.currentText().strip(),
@@ -492,7 +590,7 @@ class SettingsDialog(QDialog):
             return
         p = provider_for(name)
         self._loading = True
-        self.model_edit.setText(p.default_model)
+        _populate_model_combo(self.model_combo, name, p.default_model)
         self.provider_hint_lbl.setText(p.key_hint)
         if p.key_account:
             self.key_account_combo.setCurrentText(p.key_account)

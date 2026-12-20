@@ -39,8 +39,7 @@ class GhostCursorOverlay(QWidget):
         self._active = False
         self._returning = False
         self._pulse = 0.0
-        self._guide_rect: tuple[int, int, int, int] | None = None
-        self._guide_label: str = ""
+        self._guide_items: list[dict] = []
 
         self._anim = QPropertyAnimation(self, b"cursorPos", self)
         self._anim.setDuration(480)
@@ -100,18 +99,24 @@ class GhostCursorOverlay(QWidget):
 
     def show_guide_target(self, x: int, y: int, label: str, w: int = 76, h: int = 64) -> None:
         lx, ly = self._to_logical(x, y)
-        self._guide_rect = (lx - w // 2, ly - h // 2, w, h)
-        self._guide_label = label
+        item = {
+            "cx": lx,
+            "cy": ly,
+            "rect": (lx - w // 2, ly - h // 2, w, h),
+            "label": label,
+            "num": len(self._guide_items) + 1,
+        }
+        self._guide_items.append(item)
+        if len(self._guide_items) > 8:
+            self._guide_items.pop(0)
         self.move_to_target(x, y)
 
     def clear_guide(self) -> None:
-        self._guide_rect = None
-        self._guide_label = ""
+        self._guide_items.clear()
         self.update()
 
     def return_to_notch(self) -> None:
-        self._guide_rect = None
-        self._guide_label = ""
+        self._guide_items.clear()
         if not self.isVisible():
             return
         self._returning = True
@@ -148,28 +153,93 @@ class GhostCursorOverlay(QWidget):
 
         cx, cy = self._pos.x(), self._pos.y()
 
-        # 1b. Guide mode highlight circle/box + step label pill
-        if self._guide_rect is not None and not self._returning:
-            gx, gy, gw, gh = self._guide_rect
-            painter.setBrush(QColor(56, 189, 248, 28))
-            painter.setPen(QPen(QColor(56, 189, 248, 235), 2.5))
-            painter.drawRoundedRect(gx, gy, gw, gh, min(gw, gh) / 2.0, min(gw, gh) / 2.0)
+        # 1b. Multi-step Guide highlights + numbered badges + connecting arrows
+        if self._guide_items and not self._returning:
+            from PySide6.QtGui import QFont, QFontMetrics
 
-            if self._guide_label:
-                from PySide6.QtGui import QFont, QFontMetrics
+            font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+            painter.setFont(font)
+            fm = QFontMetrics(font)
 
-                font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
-                painter.setFont(font)
-                fm = QFontMetrics(font)
-                tw = fm.horizontalAdvance(self._guide_label) + 20
-                th = 26
-                lx = max(8, min(self._sw - tw - 8, gx + (gw - tw) // 2))
-                ly = gy - th - 8 if gy - th - 8 > 30 else gy + gh + 8
-                painter.setBrush(QColor(14, 18, 26, 238))
-                painter.setPen(QPen(QColor(56, 189, 248, 190), 1.2))
-                painter.drawRoundedRect(lx, ly, tw, th, 13, 13)
-                painter.setPen(QColor(248, 250, 252))
-                painter.drawText(lx, ly, tw, th, Qt.AlignmentFlag.AlignCenter, self._guide_label)
+            # Connecting arrows between consecutive steps
+            for idx in range(len(self._guide_items) - 1):
+                a = self._guide_items[idx]
+                b = self._guide_items[idx + 1]
+                ax, ay = float(a["cx"]), float(a["cy"])
+                bx, by = float(b["cx"]), float(b["cy"])
+                arrow_pen = QPen(QColor(56, 189, 248, 210), 2.4, Qt.PenStyle.DashLine)
+                painter.setPen(arrow_pen)
+                painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
+                # Arrowhead at (bx, by)
+                ang = math.atan2(by - ay, bx - ax)
+                ah = 11.0
+                p1 = QPointF(bx - ah * math.cos(ang - 0.45), by - ah * math.sin(ang - 0.45))
+                p2 = QPointF(bx - ah * math.cos(ang + 0.45), by - ah * math.sin(ang + 0.45))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(56, 189, 248, 235))
+                from PySide6.QtGui import QPolygonF
+                painter.drawPolygon(QPolygonF([QPointF(bx, by), p1, p2]))
+
+            # Step circles, numbered badges, and label pills
+            for item in self._guide_items:
+                gx, gy, gw, gh = item["rect"]
+                painter.setBrush(QColor(56, 189, 248, 28))
+                painter.setPen(QPen(QColor(56, 189, 248, 235), 2.4))
+                painter.drawRoundedRect(gx, gy, gw, gh, min(gw, gh) / 2.0, min(gw, gh) / 2.0)
+
+                # Numbered circle badge at top-left of highlight
+                painter.setBrush(QColor(14, 165, 233, 250))
+                painter.setPen(QPen(QColor(255, 255, 255, 230), 1.4))
+                painter.drawEllipse(gx - 8, gy - 8, 22, 22)
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(gx - 8, gy - 8, 22, 22, Qt.AlignmentFlag.AlignCenter, str(item["num"]))
+
+                lbl = str(item.get("label") or "")
+                if lbl:
+                    tw = fm.horizontalAdvance(lbl) + 20
+                    th = 26
+                    lx = max(8, min(self._sw - tw - 8, gx + (gw - tw) // 2))
+                    ly = gy - th - 10 if gy - th - 10 > 30 else gy + gh + 10
+                    painter.setBrush(QColor(14, 18, 26, 238))
+                    painter.setPen(QPen(QColor(56, 189, 248, 190), 1.2))
+                    painter.drawRoundedRect(lx, ly, tw, th, 13, 13)
+                    painter.setPen(QColor(248, 250, 252))
+                    painter.drawText(lx, ly, tw, th, Qt.AlignmentFlag.AlignCenter, lbl)
+
+            # Freefall-style floating Step-by-Step Checklist Card (top-right)
+            card_w = 276
+            row_h = 26
+            card_h = 34 + len(self._guide_items) * row_h + 10
+            card_x = max(16, self._sw - card_w - 22)
+            card_y = 54
+            painter.setBrush(QColor(12, 16, 24, 232))
+            painter.setPen(QPen(QColor(56, 189, 248, 175), 1.3))
+            painter.drawRoundedRect(card_x, card_y, card_w, card_h, 14, 14)
+
+            hdr_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+            painter.setFont(hdr_font)
+            painter.setPen(QColor(125, 211, 252))
+            painter.drawText(card_x + 12, card_y + 8, card_w - 24, 20, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "GUIDE STEPS (Esc×2 to clear)")
+
+            row_font = QFont("Segoe UI", 9, QFont.Weight.Normal)
+            painter.setFont(row_font)
+            for r_idx, item in enumerate(self._guide_items):
+                ry = card_y + 32 + r_idx * row_h
+                is_last = r_idx == len(self._guide_items) - 1
+                if is_last:
+                    painter.setBrush(QColor(14, 165, 233, 42))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(card_x + 8, ry, card_w - 16, row_h - 3, 8, 8)
+                painter.setBrush(QColor(14, 165, 233, 245) if is_last else QColor(51, 65, 85, 220))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(card_x + 14, ry + 3, 18, 18)
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(card_x + 14, ry + 3, 18, 18, Qt.AlignmentFlag.AlignCenter, str(item["num"]))
+                painter.setPen(QColor(248, 250, 252) if is_last else QColor(203, 213, 225))
+                txt = str(item.get("label") or f"Step {item['num']}")
+                if len(txt) > 33:
+                    txt = txt[:32] + "…"
+                painter.drawText(card_x + 38, ry + 1, card_w - 48, row_h - 4, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, txt)
 
         # 2. Soft outer glow + pulse ring when at target
         if not self._returning and self._anim.state() != QPropertyAnimation.State.Running:

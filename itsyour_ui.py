@@ -37,10 +37,10 @@ from engine.safety import trigger_halt
 from engine.screen import scan_foreground_ui
 from engine.settings_dialog import SettingsDialog
 from engine.settings_store import AppSettings, SettingsStore, TaskRecord
-from engine.voice import VoiceRecorder, prewarm_whisper, speak_async
+from engine.voice import VoiceRecorder, prewarm_whisper, speak_async, stop_tts
 
 
-CANVAS_W = 580
+CANVAS_W = 750
 CANVAS_H = 220
 
 STATE_RECTS = {
@@ -48,7 +48,7 @@ STATE_RECTS = {
     "listening": (296, 42, 21),
     "acting": (340, 44, 22),
     "confirm": (360, 84, 22),
-    "expanded": (560, 194, 22),
+    "expanded": (730, 194, 22),
 }
 
 
@@ -159,6 +159,7 @@ class GlassPill(QWidget):
     sig_voice_partial = Signal(str)
     sig_voice_done = Signal(str)
     sig_voice_error = Signal(str)
+    sig_tts_done = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -211,6 +212,9 @@ class GlassPill(QWidget):
         self._history_dlg: HistoryDialog | None = None
         self._confirm_event = None
         self._confirm_approved = False
+        self._task_queue: list[str] = []
+        self._task_running = False
+        self._run_gen = 0
 
         self._topmost_timer = QTimer(self)
         self._topmost_timer.setInterval(250)
@@ -237,6 +241,7 @@ class GlassPill(QWidget):
         self.sig_voice_partial.connect(lambda t: self._listen_text.setText(t))
         self.sig_voice_done.connect(self._on_voice_transcript)
         self.sig_voice_error.connect(self._on_voice_error)
+        self.sig_tts_done.connect(self._reopen_mic_after_tts)
         self._hotkeys = GlobalHotkeyListener(
             on_kill=lambda: self.sig_kill.emit(),
             on_voice_toggle=lambda: self.sig_voice.emit(),
@@ -371,7 +376,12 @@ class GlassPill(QWidget):
         self._mode_btn = self._make_chip("Ask Risky", active=True)
         self._mode_btn.clicked.connect(self._toggle_mode)
         self._look_btn = self._make_chip("Look: OFF")
+        self._look_btn.setToolTip("Live Vision (capture a fresh frame per step for visual accuracy)")
         self._look_btn.clicked.connect(self._toggle_look)
+        self._stream_on = False
+        self._stream_btn = self._make_chip("Stream: OFF")
+        self._stream_btn.setToolTip("Live Stream Buffer (1 FPS warm frame in RAM — ~0 ms capture wait, auto-fallback)")
+        self._stream_btn.clicked.connect(self._toggle_stream)
         self._vis_btn = self._make_mini("👁")
         self._vis_btn.setToolTip("Toggle Notch visibility in screenshots")
         self._vis_btn.clicked.connect(self._toggle_capture_visibility)
@@ -387,6 +397,7 @@ class GlassPill(QWidget):
         hdr.addWidget(self._hist_btn)
         hdr.addWidget(self._mode_btn)
         hdr.addWidget(self._look_btn)
+        hdr.addWidget(self._stream_btn)
         hdr.addWidget(self._vis_btn)
         hdr.addWidget(gear_btn)
         hdr.addWidget(close_btn)
@@ -506,7 +517,39 @@ class GlassPill(QWidget):
 
     def _toggle_look(self) -> None:
         self._look_on = not self._look_on
-        self._look_btn.setText("Look: ON" if self._look_on else "Look: OFF")
+        self._app_settings.live_vision = self._look_on
+        self._store.save_settings(self._app_settings)
+        self._look_btn.setText("Live: ON" if self._look_on else "Look: OFF")
+        self._look_btn.setStyleSheet(
+            "QPushButton { background: rgba(56,189,248,0.28); border: 1px solid rgba(56,189,248,0.65); "
+            "color: #ffffff; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; font-weight: 600; }"
+            if self._look_on
+            else "QPushButton { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); "
+            "color: #e2e8f0; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; }"
+        )
+
+    def _toggle_stream(self) -> None:
+        self._stream_on = not self._stream_on
+        self._app_settings.stream_vision = self._stream_on
+        self._store.save_settings(self._app_settings)
+        try:
+            from engine.live_stream import start_stream, stop_stream
+            if self._stream_on:
+                start_stream()
+            else:
+                stop_stream()
+        except Exception:
+            self._stream_on = False
+            self._app_settings.stream_vision = False
+            self._store.save_settings(self._app_settings)
+        self._stream_btn.setText("Stream: ON" if self._stream_on else "Stream: OFF")
+        self._stream_btn.setStyleSheet(
+            "QPushButton { background: rgba(48,209,88,0.28); border: 1px solid rgba(48,209,88,0.70); "
+            "color: #ffffff; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; font-weight: 600; }"
+            if self._stream_on
+            else "QPushButton { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); "
+            "color: #e2e8f0; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; }"
+        )
 
     def _toggle_capture_visibility(self) -> None:
         self._app_settings.let_model_see_itsyour = not self._app_settings.let_model_see_itsyour
@@ -576,6 +619,18 @@ class GlassPill(QWidget):
         self._cursor._anim.setDuration(durations.get(s.cursor_speed, 420))
         self._mode = "ask" if s.confirm_risky else "auto"
         self._mode_btn.setText("Ask Risky" if s.confirm_risky else "Auto")
+        self._look_on = bool(getattr(s, "live_vision", False))
+        self._look_btn.setText("Live: ON" if self._look_on else "Look: OFF")
+        self._stream_on = bool(getattr(s, "stream_vision", False))
+        self._stream_btn.setText("Stream: ON" if self._stream_on else "Stream: OFF")
+        try:
+            from engine.live_stream import start_stream, stop_stream
+            if self._stream_on:
+                start_stream()
+            else:
+                stop_stream()
+        except Exception:
+            pass
         if hasattr(self, "_mode_pills"):
             for m_id, btn in self._mode_pills.items():
                 active = m_id == s.mode
@@ -642,24 +697,35 @@ class GlassPill(QWidget):
             self._confirm_event = None
             return self._confirm_approved
 
+        self._task_running = True
+        run_gen = self._run_gen
+
         def _worker() -> None:
             try:
                 summary = run_goal_loop(
                     goal=text,
                     settings=self._app_settings,
                     vault=self._store.vault,
-                    on_status=lambda s: self.sig_brain_status.emit(s),
-                    on_cursor=lambda x, y: self.sig_brain_cursor.emit(x, y),
+                    on_status=lambda s: self.sig_brain_status.emit(s) if self._run_gen == run_gen else None,
+                    on_cursor=lambda x, y: self.sig_brain_cursor.emit(x, y) if self._run_gen == run_gen else None,
                     on_confirm=_ask_confirm_blocking,
                     task_record=rec,
-                    on_guide=lambda x, y, lbl: self.sig_brain_guide.emit(x, y, lbl),
+                    on_guide=lambda x, y, lbl: self.sig_brain_guide.emit(x, y, lbl) if self._run_gen == run_gen else None,
                 )
+                if self._run_gen != run_gen:
+                    rec.state = "stopped"
+                    rec.ended = time.time()
+                    rec.notes.append("Stopped by Esc×2")
+                    self._store.save_history(self._task_history)
+                    return
                 rec.state = "done"
                 rec.ended = time.time()
                 rec.notes.append(summary)
                 self._store.save_history(self._task_history)
                 self.sig_brain_done.emit(f"{text} -> {summary}")
             except Exception as exc:
+                if self._run_gen != run_gen:
+                    return
                 rec.state = "stopped"
                 rec.ended = time.time()
                 rec.notes.append(f"Error: {exc}")
@@ -667,6 +733,8 @@ class GlassPill(QWidget):
                 self.sig_brain_done.emit(f"{text} -> {str(exc)[:60]}")
 
         threading.Thread(target=_worker, daemon=True).start()
+        if self._always_on_voice and not self._voice.is_recording():
+            self._start_listening(keep_state=True)
 
     def _on_brain_status(self, status: str) -> None:
         self._act_label.setText(status)
@@ -680,22 +748,54 @@ class GlassPill(QWidget):
     def _on_brain_done(self, summary: str) -> None:
         from engine.safety import is_halted
 
+        self._task_running = False
         self._history.insert(0, summary)
         self._hist_label.setText(self._format_history())
         if is_halted():
+            self._task_queue.clear()
+            stop_tts()
             self._thought_cloud.hide()
             self._cursor.return_to_notch()
             self.set_state("idle", pinned=False)
             return
+
+        if self._task_queue:
+            next_goal = self._task_queue.pop(0)
+            self._act_label.setText(f"Next: {next_goal}")
+            self._run_goal_text(next_goal)
+            return
+
         self._act_label.setText(summary)
         if self._app_settings.speak_replies:
             speak_async(summary)
         if self._state != "confirm":
-            delay = 3200 if self._app_settings.mode == "guide" else (600 if self._always_on_voice else 850)
             if self._always_on_voice:
-                QTimer.singleShot(delay, lambda: (self._cursor.return_to_notch(), self._thought_cloud.hide(), self._start_listening()))
+                gen = self._run_gen
+                if self._app_settings.mode == "guide":
+                    QTimer.singleShot(
+                        3200,
+                        lambda: (
+                            (
+                                self._cursor.return_to_notch(),
+                                self._thought_cloud.hide(),
+                                self._start_listening() if (self._always_on_voice and not self._voice.is_recording()) else None,
+                            )
+                            if self._run_gen == gen and not is_halted()
+                            else None
+                        ),
+                    )
+                else:
+                    self._cursor.return_to_notch()
+                    self._thought_cloud.hide()
+                    if not self._voice.is_recording():
+                        self._start_listening()
             else:
+                delay = 3200 if self._app_settings.mode == "guide" else 850
                 QTimer.singleShot(delay, self._finish_acting)
+
+    def _reopen_mic_after_tts(self) -> None:
+        if self._always_on_voice:
+            self._start_listening()
 
     def _finish_acting(self) -> None:
         self._thought_cloud.hide()
@@ -753,12 +853,17 @@ class GlassPill(QWidget):
 
     def _on_global_kill(self) -> None:
         trigger_halt()
+        self._run_gen += 1
+        self._task_queue.clear()
+        self._task_running = False
         self._always_on_voice = False
         self._always_btn.setText("Always: OFF")
         self._confirm_approved = False
         if self._confirm_event is not None:
             self._confirm_event.set()
+        stop_tts()
         self._voice.stop()
+        self._cursor.clear_guide()
         self._thought_cloud.hide()
         self._cursor.return_to_notch()
         self.set_state("idle", pinned=False)
@@ -769,14 +874,19 @@ class GlassPill(QWidget):
         else:
             self._start_listening()
 
-    def _start_listening(self) -> None:
-        self.set_state("listening", pinned=True)
+    def _start_listening(self, keep_state: bool = False) -> None:
+        if not keep_state:
+            self.set_state("listening", pinned=True)
+        gem_key = self._store.vault.get("GEMINI_API_KEY") or ""
+        gem_model = self._app_settings.model if self._app_settings.provider.lower() == "gemini" and self._app_settings.model else "gemini-3.5-flash-lite"
         self._voice.start_capture(
             mic_name=self._app_settings.microphone_name,
             language=self._app_settings.voice_language,
             on_partial=lambda t: self.sig_voice_partial.emit(t),
             on_transcript=lambda t: self.sig_voice_done.emit(t),
             on_error=lambda err: self.sig_voice_error.emit(err),
+            gemini_api_key=gem_key,
+            gemini_model=gem_model,
         )
 
     def _stop_listening(self) -> None:
@@ -787,15 +897,31 @@ class GlassPill(QWidget):
             self.set_state("idle", pinned=False)
 
     def _on_voice_transcript(self, text: str) -> None:
+        from engine.safety import is_halted
+
+        if is_halted():
+            return
         clean = (text or "").strip()
         if not clean:
-            if self._always_on_voice:
-                QTimer.singleShot(250, self._start_listening)
+            if self._always_on_voice and not self._voice.is_recording():
+                gen = self._run_gen
+                QTimer.singleShot(
+                    200,
+                    lambda: self._start_listening(keep_state=self._task_running)
+                    if (self._always_on_voice and self._run_gen == gen and not is_halted())
+                    else None,
+                )
                 return
             self._listen_text.setText("Didn't catch that")
             QTimer.singleShot(800, lambda: self.set_state("idle", pinned=False) if self._state == "listening" else None)
             return
         self._listen_text.setText(f'"{clean}"')
+        if self._task_running:
+            self._task_queue.append(clean)
+            self._thought_cloud.show_thought(f"Queued ({len(self._task_queue)}): {clean}")
+            if self._always_on_voice and not self._voice.is_recording():
+                self._start_listening(keep_state=True)
+            return
         self._thought_cloud.show_thought(clean)
         self._run_goal_text(clean)
 

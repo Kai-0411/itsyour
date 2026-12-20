@@ -25,8 +25,11 @@ class ProviderSpec:
 
 PROVIDERS: tuple[ProviderSpec, ...] = (
     ProviderSpec("Antigravity MCP", "antigravity", None, "mcp-local", "Uses your active Antigravity session (no extra key needed)"),
+    ProviderSpec("AGY CLI", "agy_cli", None, "agy", "Runs via Antigravity CLI ('agy') if installed & signed in"),
+    ProviderSpec("Claude CLI", "claude_cli", None, "claude", "Runs via Claude Code CLI ('claude -p') if installed & signed in"),
     ProviderSpec("Gemini", "gemini", "GEMINI_API_KEY", "gemini-3.5-flash-lite", "aistudio.google.com/apikey"),
     ProviderSpec("OpenRouter", "openrouter", "OPENROUTER_API_KEY", "google/gemini-3.1-flash-lite", "openrouter.ai/keys"),
+    ProviderSpec("NVIDIA", "nvidia", "NVIDIA_API_KEY", "meta/llama-3.2-11b-vision-instruct", "build.nvidia.com (free API key)"),
     ProviderSpec("OpenAI", "openai", "OPENAI_API_KEY", "gpt-6-luna", "platform.openai.com/api-keys"),
     ProviderSpec("Anthropic", "anthropic", "ANTHROPIC_API_KEY", "claude-haiku-5-5", "console.anthropic.com/settings/keys"),
     ProviderSpec("DeepSeek", "deepseek", "DEEPSEEK_API_KEY", "deepseek-flash", "platform.deepseek.com/api_keys"),
@@ -179,6 +182,7 @@ class AppSettings:
     auto_start_brain: bool = True
     provider: str = "Antigravity MCP"
     model: str = "mcp-local"
+    strong_model: str = "auto"  # auto | custom model id for Dual-Brain escalation
     live_provider: str = "gemini-live:gemini-live-1"
     decider: str = "local"
     drive_consent: bool = False
@@ -190,6 +194,8 @@ class AppSettings:
     drawing_on: bool = True
     drawings_visible: bool = False
     let_model_see_itsyour: bool = False
+    live_vision: bool = False
+    stream_vision: bool = False  # isolated 1 FPS pre-captured live stream buffer (toggleable)
     cursor_speed: str = "normal"  # slow | normal | fast
     capture_mode: str = "screen"  # screen | app
     private_app: str = ""

@@ -1,15 +1,34 @@
 from __future__ import annotations
 
 from collections import deque
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
 from typing import Any, Deque, Dict, Optional
 from mcp.server.mcpserver import MCPServer
 
+from engine.brain import run_goal_loop
 from engine.executor import act_on_element
 from engine.look import capture_on_demand
 from engine.router import route_local_command
 from engine.safety import check_action_safety, clear_halt, trigger_halt
 from engine.screen import get_cached_element, scan_foreground_ui
-from engine.ui_bridge import send_ui_event
+from engine.settings_store import KEY_ACCOUNTS, SettingsStore
+from engine.ui_bridge import UI_IPC_HOST, UI_IPC_PORT, send_ui_event
+
+
+_VALID_MODES = ("dry-run", "guide", "background", "drive")
+_store = SettingsStore()
+
+
+def _is_ui_running(timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((UI_IPC_HOST, UI_IPC_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 mcp = MCPServer("ItsYour")
@@ -119,6 +138,104 @@ def stop_all() -> Dict[str, Any]:
     send_ui_event({"type": "idle"})
     _record("stop_all")
     return {"ok": True, "state": "idle"}
+
+
+@mcp.tool()
+def itsyours_status() -> Dict[str, Any]:
+    """Inspect whether the ItsYour notch UI is running, plus mode, provider, model, and configured key names (never secret values)."""
+    s = _store.load_settings()
+    key_names = [k for k in KEY_ACCOUNTS if _store.vault.has(k)]
+    eff_mode = "background" if (s.mode == "drive" and not s.drive_consent) else s.mode
+    return {
+        "app_connected": _is_ui_running(),
+        "mode": s.mode,
+        "effective_mode": eff_mode,
+        "drive_consent": bool(s.drive_consent),
+        "provider": s.provider,
+        "model": s.model,
+        "voice_language": s.voice_language,
+        "configured_key_names": key_names,
+        "recent_actions_count": len(_history),
+    }
+
+
+@mcp.tool()
+def itsyours_launch_app(wait_seconds: float = 6.0) -> Dict[str, Any]:
+    """Launch the ItsYour desktop notch UI (itsyour_ui.py) if it is not already running."""
+    if _is_ui_running():
+        return {"launched": False, "already_running": True, "connected": True}
+
+    ui_script = Path(__file__).resolve().parent / "itsyour_ui.py"
+    if not ui_script.exists():
+        return {"launched": False, "already_running": False, "connected": False, "error": f"Missing {ui_script}"}
+
+    kwargs: Dict[str, Any] = {
+        "cwd": str(ui_script.parent),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    subprocess.Popen([sys.executable, str(ui_script)], **kwargs)
+
+    deadline = time.monotonic() + max(0.5, min(15.0, float(wait_seconds)))
+    connected = False
+    while time.monotonic() < deadline:
+        if _is_ui_running():
+            connected = True
+            break
+        time.sleep(0.25)
+
+    _record(f"launch_app (connected={connected})")
+    return {"launched": True, "already_running": False, "connected": connected}
+
+
+@mcp.tool()
+def ui_set_mode(mode: str) -> Dict[str, Any]:
+    """Switch ItsYour mode ('dry-run', 'guide', 'background', 'drive'). Note: 'drive' still requires drive_consent in the app UI."""
+    m = (mode or "").lower().strip()
+    if m not in _VALID_MODES:
+        return {"ok": False, "error": f"Invalid mode '{mode}'. Choose from: {', '.join(_VALID_MODES)}"}
+    s = _store.load_settings()
+    s.mode = m
+    _store.save_settings(s)
+    eff = "background" if (m == "drive" and not s.drive_consent) else m
+    _record(f"set_mode: {m} (effective={eff})")
+    return {"ok": True, "mode": m, "effective_mode": eff, "drive_consent": bool(s.drive_consent)}
+
+
+@mcp.tool()
+def ui_run_task(goal: str, mode: Optional[str] = None, max_rounds: int = 12) -> Dict[str, Any]:
+    """Run a multi-step desktop goal via ItsYour's run_goal_loop (honoring Safety Gate and effective mode)."""
+    text = (goal or "").strip()
+    if not text:
+        return {"ok": False, "error": "Goal text cannot be empty."}
+    s = _store.load_settings()
+    if mode is not None:
+        m = mode.lower().strip()
+        if m not in _VALID_MODES:
+            return {"ok": False, "error": f"Invalid mode '{mode}'. Choose from: {', '.join(_VALID_MODES)}"}
+        s.mode = m
+    eff = "background" if (s.mode == "drive" and not s.drive_consent) else s.mode
+
+    send_ui_event({"type": "acting", "text": f"[{eff}] {text[:40]}"})
+    summary = run_goal_loop(
+        goal=text,
+        settings=s,
+        vault=_store.vault,
+        on_status=lambda msg: send_ui_event({"type": "acting", "text": msg[:60]}),
+        on_cursor=lambda x, y: send_ui_event({"type": "cursor_move", "x": int(x), "y": int(y)}),
+        on_confirm=lambda detail: False,  # Safe default over MCP: never auto-approve risky actions
+        max_rounds=max(1, min(12, int(max_rounds))),
+        on_guide=lambda x, y, lbl: send_ui_event({"type": "cursor_move", "x": int(x), "y": int(y)}),
+    )
+    send_ui_event({"type": "finish_acting", "delay_ms": 650})
+    _record(f"run_task[{eff}]: {summary[:60]}")
+    return {"ok": True, "mode": eff, "summary": summary}
 
 
 if __name__ == "__main__":

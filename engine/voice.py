@@ -1,36 +1,100 @@
 from __future__ import annotations
 
+import base64
+import io
+import re
 import subprocess
 import threading
 import time
+import wave
 from typing import Callable, List, Optional
 import numpy as np
+import requests
 
 
-def speak_async(text: str) -> None:
+_STT_SESSION = requests.Session()
+_TTS_SPEAKING = threading.Event()
+
+
+def is_tts_speaking() -> bool:
+    return _TTS_SPEAKING.is_set()
+
+
+def _clean_tts_text(text: str) -> str:
+    s = (text or "").strip()
+    if not s:
+        return ""
+    # Turn raw local router logs like "Local (19.8 ms): open:app_path:chrome.exe" into natural speech
+    m = re.search(r"open:(?:app_path|alias|uri|url):(.+)$", s, re.IGNORECASE)
+    if m:
+        name = m.group(1).strip().replace(".exe", "")
+        return f"Opened {name}"
+    s = re.sub(r"^Local\s*\([^)]*\):\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^\[(?:dry-run|guide|background|drive)\]\s*", "", s, flags=re.IGNORECASE)
+    s = s.replace("'", " ").replace('"', " ").split("->")[-1].strip()
+    return s[:140]
+
+
+_TTS_LOCK = threading.Lock()
+_TTS_PROC: Optional[subprocess.Popen] = None
+
+
+def stop_tts() -> None:
+    """Immediately kill any currently speaking Windows SAPI TTS process."""
+    global _TTS_PROC
+    with _TTS_LOCK:
+        proc = _TTS_PROC
+        _TTS_PROC = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    _TTS_SPEAKING.clear()
+
+
+def speak_async(text: str, on_done: Optional[Callable[[], None]] = None) -> None:
     """Speak a short reply using built-in Windows SAPI TTS (zero extra deps)."""
-    clean = (text or "").replace("'", " ").replace('"', " ").strip()
+    clean = _clean_tts_text(text)
     if not clean:
+        if on_done is not None:
+            on_done()
         return
-    clean = clean.split("->")[-1].strip()[:180]
-    if not clean:
-        return
+
+    stop_tts()
 
     def _run() -> None:
+        global _TTS_PROC
+        _TTS_SPEAKING.set()
+        proc: Optional[subprocess.Popen] = None
         try:
             ps = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                 f"$s.Speak('{clean}')"
             )
-            subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-                capture_output=True,
-                timeout=15,
-                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            with _TTS_LOCK:
+                _TTS_PROC = proc
+            proc.wait(timeout=15)
         except Exception:
-            pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        finally:
+            with _TTS_LOCK:
+                if _TTS_PROC is proc:
+                    _TTS_PROC = None
+            _TTS_SPEAKING.clear()
+            if on_done is not None:
+                on_done()
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -54,10 +118,59 @@ def prewarm_whisper() -> None:
     threading.Thread(target=_get_whisper, daemon=True).start()
 
 
+def _audio_to_wav_b64(audio: np.ndarray, sample_rate: int) -> str:
+    pcm16 = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16.tobytes())
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _transcribe_gemini(audio: np.ndarray, sample_rate: int, api_key: str, language: str, model: str = "gemini-3.5-flash-lite") -> str:
+    """Freefall-style verbatim Gemini STT (inline WAV, temperature=0.0)."""
+    lang_hint = "The speaker uses Hindi/English (Hinglish). " if language in ("hinglish", "hi", "") else f"The speaker uses {language}. "
+    prompt = (
+        f"{lang_hint}Transcribe this audio verbatim into short English/Romanized command text. "
+        "Return ONLY the spoken words, or an empty string if there is no speech. "
+        "Preserve exact titles, app names, and ordinal numbers (like 'first', 'second', 'third')."
+    )
+    use_model = (model or "gemini-3.5-flash-lite").removeprefix("models/").strip()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{use_model}:generateContent"
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"inline_data": {"mime_type": "audio/wav", "data": _audio_to_wav_b64(audio, sample_rate)}},
+                    {"text": prompt},
+                ],
+            }
+        ],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 128},
+    }
+    resp = _STT_SESSION.post(
+        url,
+        headers={"x-goog-api-key": api_key, "content-type": "application/json"},
+        json=payload,
+        timeout=12,
+    )
+    resp.raise_for_status()
+    parts = [
+        part.get("text", "")
+        for cand in resp.json().get("candidates", [])
+        for part in cand.get("content", {}).get("parts", [])
+        if part.get("text") and not part.get("thought")
+    ]
+    return "".join(parts).strip()
+
+
 class VoiceRecorder:
     """
-    On-device microphone capture (sounddevice) + faster-whisper STT.
-    Auto-stops after ~1.0 s of silence following speech, or when stop() is called.
+    Microphone capture (sounddevice) with Freefall-style Gemini STT when a key
+    is available, falling back automatically to offline faster-whisper.
     """
 
     SAMPLE_RATE = 16000
@@ -80,6 +193,8 @@ class VoiceRecorder:
         on_partial: Callable[[str], None],
         on_transcript: Callable[[str], None],
         on_error: Callable[[str], None],
+        gemini_api_key: str = "",
+        gemini_model: str = "gemini-3.5-flash-lite",
     ) -> None:
         if self.is_recording():
             return
@@ -123,24 +238,43 @@ class VoiceRecorder:
                             silence_blocks = 0
                         elif heard_speech:
                             silence_blocks += 1
-                            if silence_blocks >= 6:  # ~0.6s pause after speaking
+                            if silence_blocks >= 15:  # ~1.5s pause after speaking
                                 break
 
+                if self._stop_event.is_set():
+                    return
                 if not chunks or not heard_speech:
                     on_transcript("")
                     return
 
                 on_partial("Transcribing...")
                 audio = np.concatenate(chunks)
-                lang_arg = "en" if language in ("en", "hinglish", "") else (language if language in ("hi", "ur", "es", "fr", "de", "ja") else "en")
-                model = _get_whisper()
-                segments, _ = model.transcribe(
-                    audio,
-                    language=lang_arg,
-                    vad_filter=True,
-                    initial_prompt="Open Chrome, Open Edge, Open Claude, Search YouTube, Scroll down, Scroll up, Volume up, Mute, Minimize, Focus Settings.",
-                )
-                text = " ".join(seg.text.strip() for seg in segments).strip()
+                text = ""
+                if gemini_api_key:
+                    try:
+                        text = _transcribe_gemini(audio, self.SAMPLE_RATE, gemini_api_key, language, model=gemini_model)
+                    except Exception:
+                        text = ""
+                if self._stop_event.is_set():
+                    return
+                if not text:
+                    lang_arg = "en" if language in ("en", "hinglish", "") else (language if language in ("hi", "ur", "es", "fr", "de", "ja") else "en")
+                    model = _get_whisper()
+                    segments, _ = model.transcribe(
+                        audio,
+                        language=lang_arg,
+                        beam_size=2,
+                        condition_on_previous_text=False,
+                        vad_filter=True,
+                        initial_prompt=(
+                            "Open Chrome, Open Discord, Open WhatsApp, Open Edge, Open Claude, "
+                            "Open YouTube, Search YouTube, first video, second video, third video, "
+                            "Scroll down, Scroll up, Volume up, Mute, Minimize, Close window, Focus Settings."
+                        ),
+                    )
+                    text = " ".join(seg.text.strip() for seg in segments).strip()
+                if self._stop_event.is_set():
+                    return
                 on_transcript(text)
             except Exception as exc:
                 on_error(str(exc))
