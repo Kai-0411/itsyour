@@ -40,6 +40,9 @@ class GhostCursorOverlay(QWidget):
         self._returning = False
         self._pulse = 0.0
         self._guide_items: list[dict] = []
+        self._enabled = True
+        self._drawing_on = True
+        self._visible_in_capture = False
 
         self._anim = QPropertyAnimation(self, b"cursorPos", self)
         self._anim.setDuration(480)
@@ -54,10 +57,13 @@ class GhostCursorOverlay(QWidget):
         return self._pos
 
     def _set_cursor_pos(self, pt: QPointF) -> None:
-        if not self._trail or (
-            math.hypot(pt.x() - self._trail[-1].x(), pt.y() - self._trail[-1].y()) >= 8.0
+        if self._drawing_on and (
+            not self._trail
+            or math.hypot(pt.x() - self._trail[-1].x(), pt.y() - self._trail[-1].y()) >= 8.0
         ):
             self._trail.append(QPointF(pt))
+        elif not self._drawing_on:
+            self._trail.clear()
         self._pos = pt
         self.update()
 
@@ -83,7 +89,30 @@ class GhostCursorOverlay(QWidget):
         except Exception:
             pass
 
+    def apply_display_options(self, show_buddy: bool, drawing_on: bool, drawings_visible: bool) -> None:
+        self._enabled = bool(show_buddy)
+        self._drawing_on = bool(drawing_on)
+        self._visible_in_capture = bool(drawings_visible)
+        if not self._drawing_on:
+            self._trail.clear()
+            self._guide_items.clear()
+        if not self._enabled and self.isVisible():
+            self._anim.stop()
+            self._pulse_timer.stop()
+            self.hide()
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            if hwnd:
+                # 0x00 = WDA_NONE (visible in screenshots), 0x11 = WDA_EXCLUDEFROMCAPTURE (hidden)
+                ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00 if self._visible_in_capture else 0x11)
+        except Exception:
+            pass
+        self.update()
+
     def move_to_target(self, x: int, y: int) -> None:
+        if not self._enabled:
+            return
         lx, ly = self._to_logical(x, y)
         self._returning = False
         self._active = True
@@ -98,6 +127,11 @@ class GhostCursorOverlay(QWidget):
         self._anim.start()
 
     def show_guide_target(self, x: int, y: int, label: str, w: int = 76, h: int = 64) -> None:
+        if not self._enabled:
+            return
+        if not self._drawing_on:
+            self.move_to_target(x, y)
+            return
         lx, ly = self._to_logical(x, y)
         item = {
             "cx": lx,

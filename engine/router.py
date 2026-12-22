@@ -235,6 +235,114 @@ def toggle_master_mute() -> Tuple[bool, str]:
         return True, "Volume mute toggled"
 
 
+# --- Universal System Controls (zero hardware Fn-key or path hardcoding) ---
+
+def get_battery_status() -> Tuple[bool, str]:
+    """Read Windows battery percentage and AC charging status via Win32 GetSystemPowerStatus (~0.1ms)."""
+    class SYSTEM_POWER_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("ACLineStatus", ctypes.c_ubyte),
+            ("BatteryFlag", ctypes.c_ubyte),
+            ("BatteryLifePercent", ctypes.c_ubyte),
+            ("SystemStatusFlag", ctypes.c_ubyte),
+            ("BatteryLifeTime", ctypes.c_ulong),
+            ("BatteryFullLifeTime", ctypes.c_ulong),
+        ]
+
+    sps = SYSTEM_POWER_STATUS()
+    if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+        return False, "Could not read battery status."
+    pct = int(sps.BatteryLifePercent)
+    if pct == 255:
+        return True, "No battery detected (desktop/AC power)."
+    charging = "charging / plugged in" if sps.ACLineStatus == 1 else "on battery"
+    return True, f"Battery: {pct}% ({charging})"
+
+
+def media_control(cmd: str) -> Tuple[bool, str]:
+    """Universal Win32 media keys (works with YouTube, Spotify, VLC, Edge, Chrome on any Windows PC)."""
+    vk_map = {
+        "play_pause": (0xB3, "Media play/pause toggled"),
+        "play": (0xB3, "Media play/pause toggled"),
+        "pause": (0xB3, "Media play/pause toggled"),
+        "next": (0xB0, "Skipped to next track"),
+        "prev": (0xB1, "Went to previous track"),
+        "previous": (0xB1, "Went to previous track"),
+    }
+    key = (cmd or "").lower().strip()
+    if key not in vk_map:
+        return False, f"Unknown media command '{cmd}'. Use play_pause, next, or prev."
+    vk, msg = vk_map[key]
+    _tap_vk(vk, 1)
+    return True, msg
+
+
+def get_brightness() -> Optional[int]:
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness"],
+            capture_output=True, text=True, timeout=4, check=False,
+        )
+        out = res.stdout.strip()
+        if res.returncode == 0 and out.isdigit():
+            return int(out)
+    except Exception:
+        pass
+    return None
+
+
+def set_brightness(percent: int) -> Tuple[bool, str]:
+    target = max(0, min(100, int(percent)))
+    try:
+        ps = f"(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={target}}} | Out-Null"
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=5, check=False)
+        if res.returncode == 0:
+            return True, f"Brightness set to {target}%"
+        return False, f"Brightness control unavailable on this display: {res.stderr.strip()[:120]}"
+    except Exception as exc:
+        return False, f"Brightness failed: {exc}"
+
+
+def adjust_brightness(delta: int) -> Tuple[bool, str]:
+    cur = get_brightness()
+    if cur is None:
+        return False, "Could not read current brightness (external monitors may not support WMI brightness)."
+    return set_brightness(cur + int(delta))
+
+
+def toggle_radio(kind: str, state: str = "open") -> Tuple[bool, str]:
+    """Open or toggle Wi-Fi / Bluetooth via Windows WinRT Radio API, with clean Settings URI fallback."""
+    k = (kind or "").lower().strip()
+    s = (state or "open").lower().strip()
+    uri_map = {"wifi": "ms-settings:network-wifi", "wi-fi": "ms-settings:network-wifi", "bluetooth": "ms-settings:bluetooth"}
+    if k not in uri_map:
+        return False, f"Unknown radio '{kind}'. Use wifi or bluetooth."
+    radio_name = "WiFi" if "wi" in k else "Bluetooth"
+    if s in ("on", "off"):
+        target_state = "On" if s == "on" else "Off"
+        ps = (
+            "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+            "$null = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]; "
+            "$null = [Windows.Devices.Radios.RadioState,Windows.System.Devices,ContentType=WindowsRuntime]; "
+            "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
+            "function Await($op, $t) { $net = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $net.Wait() | Out-Null; $net.Result }; "
+            "$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]); "
+            f"$r = $radios | Where-Object {{ $_.Kind -eq '{radio_name}' }} | Select-Object -First 1; "
+            f"if (-not $r) {{ Write-Output 'MISSING'; exit 2 }}; "
+            f"$null = Await ($r.SetStateAsync([Windows.Devices.Radios.RadioState]::{target_state})) ([Windows.Devices.Radios.RadioAccessStatus]); "
+            f"Write-Output 'OK:{target_state}'"
+        )
+        try:
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=6, check=False)
+            if res.returncode == 0 and "OK:" in res.stdout:
+                return True, f"{radio_name} turned {target_state}"
+        except Exception:
+            pass
+    # Clean universal fallback: open exact Windows Settings page
+    os.startfile(uri_map[k])  # noqa: S606
+    return True, f"Opened {radio_name} settings ({uri_map[k]})"
+
+
 def _launch_app(target: str) -> Optional[str]:
     clean = target.lower().strip()
     if clean not in APP_ALIASES:
@@ -378,7 +486,7 @@ def _match_site_command(text: str) -> Optional[Tuple[str, str]]:
     # Skip complex tasks that contain follow-up UI actions after searching
     has_followup = bool(
         re.search(
-            r"\b(?:and\s+(?:play|send|type|scroll|select|press|like|follow|message|comment|download))\b",
+            r"\b(?:(?:and|then)\s+(?:play|send|type|scroll|select|press|like|follow|message|comment|download|copy|paste|click))\b|\b(?:copy|paste)\b",
             low,
         )
     )
@@ -512,6 +620,12 @@ def _tap_vk(vk: int, times: int = 1) -> None:
 _LAST_SCROLL: Optional[Tuple[float, str, int]] = None  # (monotonic_ts, direction, ticks)
 
 
+def clear_router_memory() -> None:
+    """Clear follow-up scroll memory when a task is stopped/reset."""
+    global _LAST_SCROLL
+    _LAST_SCROLL = None
+
+
 def _route_single_command(raw: str) -> Optional[str]:
     """Execute one local command immediately. Returns action label or None if AI is needed."""
     global _LAST_SCROLL
@@ -598,6 +712,32 @@ def _route_single_command(raw: str) -> Optional[str]:
     if cmd in ("minimize", "minimize window"):
         auto.SendKeys("{LWin}{Down}", waitTime=0.25)
         return "minimize"
+
+    if cmd in ("next song", "next track", "agla gaana", "next music"):
+        media_control("next")
+        return "media_next"
+
+    if cmd in ("previous song", "previous track", "prev track", "pichla gaana"):
+        media_control("prev")
+        return "media_prev"
+
+    if cmd in ("play pause", "pause music", "resume music", "gaana roko", "gaana chalao"):
+        media_control("play_pause")
+        return "media_play_pause"
+
+    if cmd in ("battery", "battery status", "battery percentage", "battery kitni hai"):
+        _, bmsg = get_battery_status()
+        return bmsg
+
+    m_radio = re.match(r"^(wi-?fi|bluetooth)\s+(on|off|open|settings)$", cmd)
+    if m_radio:
+        _, rmsg = toggle_radio(m_radio.group(1), m_radio.group(2))
+        return rmsg
+
+    m_br = re.match(r"^brightness\s+(\d{1,3})\s*%?$", cmd)
+    if m_br:
+        _, br_msg = set_brightness(int(m_br.group(1)))
+        return br_msg
 
     if cmd in ("new tab", "open new tab"):
         auto.SendKeys("{Ctrl}t", waitTime=0.25)

@@ -160,6 +160,12 @@ class GlassPill(QWidget):
     sig_voice_done = Signal(str)
     sig_voice_error = Signal(str)
     sig_tts_done = Signal()
+    sig_ws_status = Signal(str)
+    sig_ws_state = Signal(bool)
+    sig_ws_error = Signal(str)
+    sig_ws_transcript = Signal(str, str)
+    sig_ws_tool = Signal(str, str, bool, float)
+    sig_ws_turn_done = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -225,7 +231,7 @@ class GlassPill(QWidget):
         self._cursor = GhostCursorOverlay()
         self._thought_cloud = ThoughtCloudBubble()
         self._voice = VoiceRecorder()
-        prewarm_whisper()
+        prewarm_whisper(self._app_settings.whisper_model)
         self._apply_settings(self._app_settings)
         self._center_top()
         self._sync_ui_visibility()
@@ -238,10 +244,16 @@ class GlassPill(QWidget):
         self.sig_brain_guide.connect(lambda x, y, lbl: self._cursor.show_guide_target(x, y, lbl))
         self.sig_brain_confirm.connect(self._on_brain_confirm)
         self.sig_brain_done.connect(self._on_brain_done)
-        self.sig_voice_partial.connect(lambda t: self._listen_text.setText(t))
+        self.sig_voice_partial.connect(self._on_voice_partial)
         self.sig_voice_done.connect(self._on_voice_transcript)
         self.sig_voice_error.connect(self._on_voice_error)
         self.sig_tts_done.connect(self._reopen_mic_after_tts)
+        self.sig_ws_status.connect(self._on_ws_status)
+        self.sig_ws_state.connect(self._on_ws_state)
+        self.sig_ws_error.connect(self._on_ws_error)
+        self.sig_ws_transcript.connect(self._on_ws_transcript)
+        self.sig_ws_tool.connect(self._on_ws_tool)
+        self.sig_ws_turn_done.connect(self._on_ws_turn_done)
         self._hotkeys = GlobalHotkeyListener(
             on_kill=lambda: self.sig_kill.emit(),
             on_voice_toggle=lambda: self.sig_voice.emit(),
@@ -330,7 +342,7 @@ class GlassPill(QWidget):
         self._act_label = QLabel(self._status_text)
         self._act_label.setStyleSheet("color: #e2e8f0; font-size: 12px;")
         stop_act = self._make_chip("Esc×2", danger=True)
-        stop_act.clicked.connect(lambda: self.set_state("idle", pinned=False))
+        stop_act.clicked.connect(self._on_global_kill)
         act_row.addWidget(self._act_dot)
         act_row.addWidget(self._act_label, 1)
         act_row.addWidget(stop_act)
@@ -382,6 +394,15 @@ class GlassPill(QWidget):
         self._stream_btn = self._make_chip("Stream: OFF")
         self._stream_btn.setToolTip("Live Stream Buffer (1 FPS warm frame in RAM — ~0 ms capture wait, auto-fallback)")
         self._stream_btn.clicked.connect(self._toggle_stream)
+        self._ws_on = False
+        self._ws_ptt_active = False
+        self._last_ws_frame_hash = ""
+        self._ws_frame_timer = QTimer(self)
+        self._ws_frame_timer.setInterval(1000)
+        self._ws_frame_timer.timeout.connect(self._tick_ws_stream_frame)
+        self._ws_btn = self._make_chip("WS: OFF")
+        self._ws_btn.setToolTip("Gemini 4 Live WebSocket (isolated WS brain + own mic stream; OFF = existing models untouched)")
+        self._ws_btn.clicked.connect(self._toggle_ws)
         self._vis_btn = self._make_mini("👁")
         self._vis_btn.setToolTip("Toggle Notch visibility in screenshots")
         self._vis_btn.clicked.connect(self._toggle_capture_visibility)
@@ -398,6 +419,7 @@ class GlassPill(QWidget):
         hdr.addWidget(self._mode_btn)
         hdr.addWidget(self._look_btn)
         hdr.addWidget(self._stream_btn)
+        hdr.addWidget(self._ws_btn)
         hdr.addWidget(self._vis_btn)
         hdr.addWidget(gear_btn)
         hdr.addWidget(close_btn)
@@ -503,13 +525,71 @@ class GlassPill(QWidget):
     def _format_history(self) -> str:
         return "\n".join(f"• {item}" for item in self._history[:2])
 
+    def _tick_ws_stream_frame(self) -> None:
+        """Push changed Stream RAM frames (~1 FPS) ONLY when WS: ON + Stream: ON + Always: ON."""
+        from engine.safety import is_halted
+
+        if not (self._ws_on and self._stream_on and self._always_on_voice) or is_halted():
+            return
+        try:
+            import base64
+            import hashlib
+            from engine.live_stream import get_latest_frame_b64
+            from engine.live_ws import get_live_ws
+
+            ws = get_live_ws()
+            if not ws.connected:
+                return
+            frame_b64 = get_latest_frame_b64(max_age_s=2.5)
+            if not frame_b64:
+                return
+            digest = hashlib.md5(frame_b64.encode("ascii")).hexdigest()
+            if digest == self._last_ws_frame_hash:
+                return
+            self._last_ws_frame_hash = digest
+            ws.send_frame_bytes(base64.b64decode(frame_b64))
+        except Exception:
+            pass
+
+    def _sync_ws_frame_timer(self) -> None:
+        if self._ws_on and self._stream_on and self._always_on_voice:
+            if not self._ws_frame_timer.isActive():
+                self._last_ws_frame_hash = ""
+                self._ws_frame_timer.start()
+        else:
+            self._ws_frame_timer.stop()
+            self._last_ws_frame_hash = ""
+
     def _toggle_always_on(self) -> None:
         self._always_on_voice = not self._always_on_voice
         self._always_btn.setText("Always: ON" if self._always_on_voice else "Always: OFF")
+        if self._ws_on:
+            # In WebSocket mode, reuse the exact same Always: ON/OFF button to control the WS mic stream
+            from engine.live_ws import get_live_ws
+            get_live_ws().set_mic_enabled(self._always_on_voice)
+            self._listen_text.setText("WS Mic: Listening..." if self._always_on_voice else "WS Mic: OFF")
+            if self._always_on_voice:
+                get_live_ws().send_screen_snapshot()
+                self.set_state("listening", pinned=True)
+            elif self._state == "listening":
+                self.set_state("idle", pinned=False)
+            self._sync_ws_frame_timer()
+            return
         if self._always_on_voice:
             self._start_listening()
         else:
             self._stop_listening()
+
+    def _tick_follow_cursor(self) -> None:
+        if self._state != "idle" or not self._app_settings.follow_cursor or not self._app_settings.show_buddy:
+            return
+        try:
+            from PySide6.QtGui import QCursor
+            pt = QCursor.pos()
+            dpr = self._cursor.devicePixelRatioF() or 1.0
+            self._cursor.move_to_target(int((pt.x() + 18) * dpr), int((pt.y() + 18) * dpr))
+        except Exception:
+            pass
 
     def _toggle_mode(self) -> None:
         self._mode = "auto" if self._mode == "ask" else "ask"
@@ -550,6 +630,167 @@ class GlassPill(QWidget):
             else "QPushButton { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); "
             "color: #e2e8f0; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; }"
         )
+        self._sync_ws_frame_timer()
+
+    def _style_ws_btn(self, connected: bool) -> None:
+        self._ws_btn.setText("WS: ON" if (connected or self._ws_on) else "WS: OFF")
+        self._ws_btn.setStyleSheet(
+            "QPushButton { background: rgba(168,85,247,0.34); border: 1px solid rgba(192,132,252,0.85); "
+            "color: #ffffff; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; font-weight: 600; }"
+            if connected
+            else (
+                "QPushButton { background: rgba(168,85,247,0.18); border: 1px solid rgba(192,132,252,0.45); "
+                "color: #e9d5ff; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; font-weight: 600; }"
+                if self._ws_on
+                else "QPushButton { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); "
+                "color: #e2e8f0; border-radius: 8px; padding: 3px 8px; font-size: 10.5px; }"
+            )
+        )
+
+    def _toggle_ws(self) -> None:
+        self._ws_on = not self._ws_on
+        self._app_settings.ws_live_enabled = self._ws_on
+        self._store.save_settings(self._app_settings)
+        self._apply_ws_state()
+
+    def _apply_ws_state(self) -> None:
+        from engine.live_ws import get_live_ws
+        from engine.safety import clear_halt
+
+        ws = get_live_ws()
+        if self._ws_on:
+            if ws.running:
+                self._style_ws_btn(ws.connected)
+                return
+            clear_halt()
+            # Keep legacy voice/engine strictly OFF while WebSocket mode is active
+            self._voice.stop()
+            ws.set_mic_enabled(self._always_on_voice)
+            self._style_ws_btn(False)
+            self._act_label.setText("Starting Gemini 4 Live WS...")
+            ws.start(
+                api_key=self._store.vault.get("GEMINI_API_KEY") or "",
+                thinking_level=getattr(self._app_settings, "ws_thinking_level", "minimal"),
+                mode=self._app_settings.mode,
+                confirm_risky=self._app_settings.confirm_risky,
+                on_status=lambda s: self.sig_ws_status.emit(s),
+                on_transcript=lambda r, t: self.sig_ws_transcript.emit(r, t),
+                on_error=lambda e: self.sig_ws_error.emit(e),
+                on_state=lambda c: self.sig_ws_state.emit(c),
+                on_tool=lambda l, m, ok, ms: self.sig_ws_tool.emit(l, m, ok, ms),
+                on_turn_done=lambda: self.sig_ws_turn_done.emit(),
+            )
+        else:
+            ws.stop()
+            self._style_ws_btn(False)
+        self._sync_ws_frame_timer()
+
+    def _on_ws_status(self, msg: str) -> None:
+        self._status_text = msg
+        self._act_label.setText(msg)
+
+    def _on_ws_state(self, connected: bool) -> None:
+        if not connected and not self._ws_on:
+            self._style_ws_btn(False)
+            return
+        self._style_ws_btn(connected)
+
+    def _on_ws_error(self, err: str) -> None:
+        self._ws_on = False
+        self._ws_ptt_active = False
+        self._last_ws_frame_hash = ""
+        self._ws_frame_timer = QTimer(self)
+        self._ws_frame_timer.setInterval(1000)
+        self._ws_frame_timer.timeout.connect(self._tick_ws_stream_frame)
+        self._app_settings.ws_live_enabled = False
+        self._store.save_settings(self._app_settings)
+        self._style_ws_btn(False)
+        self._status_text = f"WS off: {err}"
+        self._act_label.setText(self._status_text)
+        self._listen_text.setText(self._status_text[:48])
+
+    def _ensure_ws_history_record(self, title: str) -> TaskRecord:
+        import time
+        import uuid
+
+        if self._task_history and self._task_history[0].mode == "ws-live" and self._task_history[0].state == "active":
+            return self._task_history[0]
+        rec = TaskRecord(
+            id=uuid.uuid4().hex,
+            title=title[:120],
+            state="active",
+            started=time.time(),
+            mode="ws-live",
+        )
+        self._task_history.insert(0, rec)
+        self._store.save_history(self._task_history)
+        return rec
+
+    def _on_ws_transcript(self, role: str, text: str) -> None:
+        from engine.safety import is_halted
+
+        if is_halted():
+            return
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if role == "user":
+            self._listen_text.setText(f'WS: "{clean}"')
+            self._ensure_ws_history_record(clean)
+        else:
+            self._act_label.setText(f"WS: {clean[:72]}")
+            if self._task_history and self._task_history[0].mode == "ws-live":
+                rec = self._task_history[0]
+                if not rec.notes:
+                    rec.notes.append(clean[:120])
+                else:
+                    rec.notes[0] = (rec.notes[0] + " " + clean)[:160]
+                self._store.save_history(self._task_history)
+
+    def _on_ws_tool(self, line: str, msg: str, ok: bool, act_ms: float) -> None:
+        import time
+        import uuid
+        from engine.safety import is_halted
+
+        if is_halted():
+            return
+
+        rec = self._ensure_ws_history_record(line)
+        rec.steps.append(StepRecord(id=uuid.uuid4().hex, line=line, text=msg, ok=ok, act=act_ms))
+        rec.ended = time.time()
+        self._store.save_history(self._task_history)
+        if self._history_dlg is not None:
+            self._history_dlg.set_tasks(self._task_history)
+
+    def _on_ws_turn_done(self) -> None:
+        import time
+        from engine.safety import is_halted
+
+        if is_halted():
+            return
+
+        if self._task_history and self._task_history[0].mode == "ws-live" and self._task_history[0].state == "active":
+            rec = self._task_history[0]
+            rec.state = "done"
+            rec.ended = time.time()
+            self._store.save_history(self._task_history)
+            if self._history_dlg is not None:
+                self._history_dlg.set_tasks(self._task_history)
+        # Push-to-Talk auto-off: only auto-close WS mic when Always: ON is OFF
+        if self._ws_on and self._ws_ptt_active and not self._always_on_voice:
+            self._ws_ptt_active = False
+            try:
+                from engine.live_ws import get_live_ws
+                get_live_ws().set_mic_enabled(False)
+            except Exception:
+                pass
+            self._listen_text.setText("WS Mic: OFF")
+            if self._state == "listening":
+                self.set_state("idle", pinned=False)
+        elif self._ws_on and self._always_on_voice:
+            # Keep the listening overlay visible as long as Always: ON is active
+            self._listen_text.setText("WS Mic: Listening...")
+            self.set_state("listening", pinned=True)
 
     def _toggle_capture_visibility(self) -> None:
         self._app_settings.let_model_see_itsyour = not self._app_settings.let_model_see_itsyour
@@ -617,12 +858,27 @@ class GlassPill(QWidget):
     def _apply_settings(self, s: AppSettings) -> None:
         durations = {"slow": 620, "normal": 420, "fast": 220}
         self._cursor._anim.setDuration(durations.get(s.cursor_speed, 420))
+        self._cursor.apply_display_options(
+            show_buddy=bool(s.show_buddy),
+            drawing_on=bool(s.drawing_on),
+            drawings_visible=bool(s.drawings_visible),
+        )
+        if not hasattr(self, "_follow_timer"):
+            self._follow_timer = QTimer(self)
+            self._follow_timer.setInterval(260)
+            self._follow_timer.timeout.connect(self._tick_follow_cursor)
+        if s.follow_cursor and s.show_buddy:
+            self._follow_timer.start()
+        else:
+            self._follow_timer.stop()
         self._mode = "ask" if s.confirm_risky else "auto"
         self._mode_btn.setText("Ask Risky" if s.confirm_risky else "Auto")
         self._look_on = bool(getattr(s, "live_vision", False))
         self._look_btn.setText("Live: ON" if self._look_on else "Look: OFF")
         self._stream_on = bool(getattr(s, "stream_vision", False))
         self._stream_btn.setText("Stream: ON" if self._stream_on else "Stream: OFF")
+        self._ws_on = bool(getattr(s, "ws_live_enabled", False))
+        self._apply_ws_state()
         try:
             from engine.live_stream import start_stream, stop_stream
             if self._stream_on:
@@ -668,15 +924,38 @@ class GlassPill(QWidget):
         if not text:
             return
         self._input.clear()
+        if self._ws_on:
+            # Strict isolation: while WS: ON, never fall back silently to legacy REST engine
+            from engine.live_ws import get_live_ws
+            from engine.safety import clear_halt
+
+            clear_halt()
+            if get_live_ws().send_text(text, include_screen=True):
+                self._status_text = f"WS: {text}"
+                self._act_label.setText(self._status_text)
+                self._ensure_ws_history_record(text)
+                return
+            self._status_text = "WS connecting — please retry in a moment"
+            self._act_label.setText(self._status_text)
+            return
         self._run_goal_text(text)
 
     def _run_goal_text(self, text: str) -> None:
         import threading
         import time
         import uuid
+        from engine.safety import clear_halt
+
+        # Cancel any lingering previous worker so outputs never mix across tasks
+        if self._task_running:
+            trigger_halt()
+        self._run_gen += 1
+        self._task_queue.clear()
+        clear_halt()
 
         self._status_text = f"Planning: {text}"
         self._act_label.setText(self._status_text)
+        self._listen_text.setText("Listening...")
         self.set_state("acting", pinned=True)
 
         rec = TaskRecord(
@@ -749,15 +1028,18 @@ class GlassPill(QWidget):
         from engine.safety import is_halted
 
         self._task_running = False
-        self._history.insert(0, summary)
-        self._hist_label.setText(self._format_history())
         if is_halted():
             self._task_queue.clear()
+            self._status_text = ""
+            self._act_label.setText("")
+            self._listen_text.setText("Listening...")
             stop_tts()
             self._thought_cloud.hide()
             self._cursor.return_to_notch()
             self.set_state("idle", pinned=False)
             return
+        self._history.insert(0, summary)
+        self._hist_label.setText(self._format_history())
 
         if self._task_queue:
             next_goal = self._task_queue.pop(0)
@@ -766,12 +1048,16 @@ class GlassPill(QWidget):
             return
 
         self._act_label.setText(summary)
-        if self._app_settings.speak_replies:
-            speak_async(summary)
+        will_speak = bool(self._app_settings.speak_replies)
+        if will_speak:
+            speak_async(summary, on_done=lambda: self.sig_tts_done.emit())
         if self._state != "confirm":
             if self._always_on_voice:
                 gen = self._run_gen
-                if self._app_settings.mode == "guide":
+                if will_speak:
+                    self._cursor.return_to_notch()
+                    self._thought_cloud.hide()
+                elif self._app_settings.mode == "guide":
                     QTimer.singleShot(
                         3200,
                         lambda: (
@@ -857,24 +1143,93 @@ class GlassPill(QWidget):
         self._task_queue.clear()
         self._task_running = False
         self._always_on_voice = False
+        self._ws_ptt_active = False
+        self._sync_ws_frame_timer()
         self._always_btn.setText("Always: OFF")
         self._confirm_approved = False
+        # Full text & memory reset so the next task never mixes with the stopped one
+        self._input.clear()
+        self._status_text = ""
+        self._act_label.setText("")
+        self._listen_text.setText("Listening...")
+        self._confirm_title.setText("")
+        try:
+            from engine.brain import clear_recent_turns
+            clear_recent_turns()
+        except Exception:
+            pass
+        try:
+            from engine.router import clear_router_memory
+            clear_router_memory()
+        except Exception:
+            pass
+        if self._task_history and self._task_history[0].state in ("active", "running"):
+            rec = self._task_history[0]
+            rec.state = "stopped"
+            rec.ended = time.time()
+            if not any("Stopped" in n for n in rec.notes):
+                rec.notes.append("Stopped by Esc×2 / Stop")
+            self._store.save_history(self._task_history)
+            if self._history_dlg is not None:
+                self._history_dlg.set_tasks(self._task_history)
         if self._confirm_event is not None:
             self._confirm_event.set()
         stop_tts()
         self._voice.stop()
+        try:
+            from engine.live_ws import get_live_ws
+            get_live_ws().set_mic_enabled(False)
+            get_live_ws().cancel_audio_and_turn()
+        except Exception:
+            pass
         self._cursor.clear_guide()
         self._thought_cloud.hide()
         self._cursor.return_to_notch()
         self.set_state("idle", pinned=False)
 
+    def _on_voice_partial(self, text: str) -> None:
+        from engine.safety import is_halted
+
+        if is_halted() or not self._voice.is_recording():
+            return
+        self._listen_text.setText(text)
+
     def _on_voice_toggle(self) -> None:
+        if self._ws_on:
+            # Push-to-Talk in WS mode: NEVER flip Always: ON!
+            # Auto-turns off after the AI finishes its turn when Always: OFF.
+            from engine.live_ws import get_live_ws
+            from engine.safety import clear_halt
+
+            ws = get_live_ws()
+            if self._always_on_voice:
+                # If Always: ON is already active, Right Alt toggles it OFF cleanly
+                self._toggle_always_on()
+                return
+            if self._ws_ptt_active:
+                self._ws_ptt_active = False
+                ws.set_mic_enabled(False)
+                self._listen_text.setText("WS Mic: OFF")
+                if self._state == "listening":
+                    self.set_state("idle", pinned=False)
+            else:
+                clear_halt()
+                self._ws_ptt_active = True
+                ws.set_mic_enabled(True)
+                ws.send_screen_snapshot()
+                self._listen_text.setText("WS Mic: Listening...")
+                self.set_state("listening", pinned=True)
+            return
         if self._state == "listening" or self._voice.is_recording():
             self._stop_listening()
         else:
             self._start_listening()
 
     def _start_listening(self, keep_state: bool = False) -> None:
+        from engine.safety import clear_halt
+
+        clear_halt()
+        self._listen_text.setText("Listening...")
         if not keep_state:
             self.set_state("listening", pinned=True)
         gem_key = self._store.vault.get("GEMINI_API_KEY") or ""
@@ -882,6 +1237,10 @@ class GlassPill(QWidget):
         self._voice.start_capture(
             mic_name=self._app_settings.microphone_name,
             language=self._app_settings.voice_language,
+            whisper_model=self._app_settings.whisper_model,
+            stt_model=self._app_settings.stt_model,
+            stt_fallback=getattr(self._app_settings, "stt_fallback", "faster-whisper"),
+            deepgram_api_key=self._store.vault.get("DEEPGRAM_API_KEY") or "",
             on_partial=lambda t: self.sig_voice_partial.emit(t),
             on_transcript=lambda t: self.sig_voice_done.emit(t),
             on_error=lambda err: self.sig_voice_error.emit(err),
@@ -890,16 +1249,32 @@ class GlassPill(QWidget):
         )
 
     def _stop_listening(self) -> None:
+        trigger_halt()
         self._always_on_voice = False
+        self._ws_ptt_active = False
+        self._sync_ws_frame_timer()
         self._always_btn.setText("Always: OFF")
         self._voice.stop()
-        if self._state == "listening":
+        stop_tts()
+        try:
+            from engine.live_ws import get_live_ws
+            ws = get_live_ws()
+            ws.set_mic_enabled(False)
+            ws.cancel_audio_and_turn()
+        except Exception:
+            pass
+        self._input.clear()
+        self._status_text = ""
+        self._act_label.setText("")
+        self._listen_text.setText("Listening...")
+        if self._state in ("listening", "acting"):
             self.set_state("idle", pinned=False)
 
     def _on_voice_transcript(self, text: str) -> None:
         from engine.safety import is_halted
 
         if is_halted():
+            self._listen_text.setText("Listening...")
             return
         clean = (text or "").strip()
         if not clean:
@@ -917,10 +1292,20 @@ class GlassPill(QWidget):
             return
         self._listen_text.setText(f'"{clean}"')
         if self._task_running:
-            self._task_queue.append(clean)
-            self._thought_cloud.show_thought(f"Queued ({len(self._task_queue)}): {clean}")
-            if self._always_on_voice and not self._voice.is_recording():
-                self._start_listening(keep_state=True)
+            # Dynamic mid-task interruption (zero hardcoded word lists — works in ANY language!):
+            # immediately halt the active task and let the brain handle the user's new intent
+            # (stop/cancel, correction like "nahi ye nahi", or urgent command like "minimize").
+            trigger_halt()
+            self._run_gen += 1
+            self._task_queue.clear()
+            self._task_running = False
+            stop_tts()
+            self._thought_cloud.show_thought(f"Interrupting -> {clean}")
+            gen = self._run_gen
+            QTimer.singleShot(
+                90,
+                lambda: self._run_goal_text(clean) if self._run_gen == gen else None,
+            )
             return
         self._thought_cloud.show_thought(clean)
         self._run_goal_text(clean)

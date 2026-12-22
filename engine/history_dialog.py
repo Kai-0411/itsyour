@@ -26,12 +26,12 @@ from engine.settings_store import StepRecord, TaskRecord
 
 CLOCK_NAMES = ("See", "Send", "Think", "Act", "App", "Check")
 CLOCK_COLORS = (
-    QColor("#64748b"),
-    QColor("#94a3b8"),
-    QColor("#0ea5e9"),
-    QColor("#38bdf8"),
-    QColor("#30d158"),
-    QColor("#a78bfa"),
+    QColor("#14b8a6"),  # See   - Teal
+    QColor("#f59e0b"),  # Send  - Amber
+    QColor("#3b82f6"),  # Think - Blue
+    QColor("#ef4444"),  # Act   - Red
+    QColor("#22c55e"),  # App   - Green
+    QColor("#a855f7"),  # Check - Purple
 )
 
 

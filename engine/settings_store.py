@@ -196,6 +196,8 @@ class AppSettings:
     let_model_see_itsyour: bool = False
     live_vision: bool = False
     stream_vision: bool = False  # isolated 1 FPS pre-captured live stream buffer (toggleable)
+    ws_live_enabled: bool = False  # isolated Gemini 4 Live WebSocket mode (toggleable)
+    ws_thinking_level: str = "minimal"  # minimal | low | medium | high
     cursor_speed: str = "normal"  # slow | normal | fast
     capture_mode: str = "screen"  # screen | app
     private_app: str = ""
@@ -204,6 +206,8 @@ class AppSettings:
     stop_shortcut: str = "Esc Esc"
     voice_local: bool = True
     stt_model: str = "auto"
+    stt_fallback: str = "faster-whisper"  # none | faster-whisper | parakeet:tdt-0.6b-v2 | deepgram:nova-3 | gemini:gemini-3.5-flash-lite
+    whisper_model: str = "small"  # tiny | base | small | medium | large-v3-turbo
     voice_language: str = "hinglish"
     speak_replies: bool = False
     microphone_name: str = ""

@@ -72,6 +72,45 @@ def _move_and_click(x: int, y: int) -> None:
     auto.Click(x, y)
 
 
+def _double_click(x: int, y: int) -> None:
+    """Reliable Windows double-click (uiautomation has no DoubleClick function)."""
+    import time
+
+    user32.SetCursorPos(int(x), int(y))
+    for _ in range(2):
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        time.sleep(0.05)
+
+
+def _drag_mouse(x1: int, y1: int, x2: int, y2: int, steps: int = 22) -> None:
+    """Smooth Win32 drag using MOUSEEVENTF_MOVE|ABSOLUTE (works in Win11 Paint, WinUI 3, Electron, sliders)."""
+    import time
+
+    sw = max(1, user32.GetSystemMetrics(0) - 1)
+    sh = max(1, user32.GetSystemMetrics(1) - 1)
+
+    def _move_abs(px: int, py: int) -> None:
+        ax = int(round(max(0, min(sw, px)) * 65535.0 / sw))
+        ay = int(round(max(0, min(sh, py)) * 65535.0 / sh))
+        user32.mouse_event(0x0001 | 0x8000, ax, ay, 0, 0)  # MOUSEEVENTF_MOVE | ABSOLUTE
+
+    user32.SetCursorPos(int(x1), int(y1))
+    _move_abs(int(x1), int(y1))
+    time.sleep(0.08)
+    user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+    time.sleep(0.08)
+    n = max(6, min(40, int(steps)))
+    for i in range(1, n + 1):
+        t = i / float(n)
+        cx = int(round(x1 + (x2 - x1) * t))
+        cy = int(round(y1 + (y2 - y1) * t))
+        _move_abs(cx, cy)
+        time.sleep(0.015)
+    time.sleep(0.05)
+    user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+
+
 def act_on_element(
     action: str,
     element_id: Optional[int] = None,
@@ -98,7 +137,7 @@ def act_on_element(
             covered = _is_point_covered(ctrl, *target_pos)
             if covered:
                 return {"ok": False, "error": f"Covered by '{covered}'. Close/move it or focus the target window first."}
-            auto.DoubleClick(*target_pos)
+            _double_click(*target_pos)
             return {"ok": True, "method": "DoubleClick", "pos": list(target_pos)}
 
         if action == "right_click":
@@ -150,8 +189,17 @@ def act_on_element(
         return {"ok": True, "method": "ClickCoords", "pos": [int(x), int(y)]}
 
     if action == "double_click" and x is not None and y is not None:
-        auto.DoubleClick(int(x), int(y))
+        _double_click(int(x), int(y))
         return {"ok": True, "method": "DoubleClickCoords", "pos": [int(x), int(y)]}
+
+    if action == "drag" and x is not None and y is not None:
+        # Expects end coords packed in value as "x2,y2"
+        parts = [p.strip() for p in str(value or "").split(",")]
+        if len(parts) == 2:
+            x2, y2 = int(float(parts[0])), int(float(parts[1]))
+            _drag_mouse(int(x), int(y), x2, y2)
+            return {"ok": True, "method": f"Drag({int(x)},{int(y)}->{x2},{y2})", "pos": [x2, y2]}
+        return {"ok": False, "error": "drag requires x, y (start) and value='x2,y2' (end)."}
 
     if action == "right_click" and x is not None and y is not None:
         auto.RightClick(int(x), int(y))

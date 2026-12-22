@@ -22,10 +22,15 @@ from engine.router import (
     _detect_browser_hint,
     _launch_app,
     _open_url_in_browser,
+    adjust_brightness,
     adjust_master_volume,
+    get_battery_status,
+    media_control,
     route_local_command,
+    set_brightness,
     set_master_volume,
     toggle_master_mute,
+    toggle_radio,
 )
 from engine.safety import check_action_safety, clear_halt, is_halted
 from engine.screen import get_cached_element, scan_foreground_ui
@@ -36,7 +41,12 @@ _HTTP_SESSION = requests.Session()
 # OsmoDive-style 8-turn in-memory follow-up buffer (RAM only, never written to disk)
 _RECENT_TURNS: "deque[str]" = deque(maxlen=8)
 
-VALID_TOOLS_HINT = "Valid tools: click, double_click, right_click, type, hotkey, scroll, volume, open_url, open_app, window, wait, look, done."
+
+def clear_recent_turns() -> None:
+    """Clear short RAM turn memory so a stopped/killed task never leaks into the next task."""
+    _RECENT_TURNS.clear()
+
+VALID_TOOLS_HINT = "Valid tools: click, click_xy, double_click, right_click, drag, type, copy_text, copy_image, file_op, hotkey, scroll, volume, system, open_url, open_app, window, wait, look, done."
 
 
 SYSTEM_PROMPT = """You are ItsYour, a fast Windows desktop automation brain (inspired by OsmoDive).
@@ -45,26 +55,43 @@ Respond with ONLY ONE JSON object on a single line — no markdown, no extra tex
 - {"action": "volume", "delta": 5}               (adjust volume by exact percent, e.g. +5 or -10)
 - {"action": "volume", "percent": 70}            (set exact master volume 0-100)
 - {"action": "volume", "mute": true}             (toggle mute)
+- {"action": "system", "op": "brightness", "percent": 50} (or "delta": 10/-10)
+- {"action": "system", "op": "wifi", "state": "on"}       (state: on | off | open)
+- {"action": "system", "op": "bluetooth", "state": "on"}  (state: on | off | open)
+- {"action": "system", "op": "media", "cmd": "play_pause"} (cmd: play_pause | next | prev)
+- {"action": "system", "op": "battery"}                   (read battery % and charging status)
 - {"action": "open_url", "url": "https://...", "browser": "<name>"} (open URL; pass browser name if user requested a specific browser)
 - {"action": "open_app", "name": "notepad"}      (launch an installed Windows app by name)
 - {"action": "window", "op": "focus", "name": "Chrome"} (op: focus | minimize | maximize | close | snap_left | snap_right | resize | move | center | pin | unpin; resize supports w/h OR relative scale e.g. 1.15/0.85 OR dw/dh; move supports dx/dy OR x/y)
 - {"action": "wait", "seconds": 2}               (pause 0.1-10s for page/app/download to load)
 - {"action": "click", "id": 4}                   (single-click UIA element id)
+- {"action": "click_xy", "x": 500, "y": 300, "kind": "click"} (coordinate click for PDF/canvas/games without UIA id; kind: click | double_click | right_click)
 - {"action": "double_click", "id": 4}            (double-click UIA element id / desktop icon / file)
 - {"action": "right_click", "id": 4}             (right-click UIA element id to open context menu)
+- {"action": "drag", "x1": 400, "y1": 350, "x2": 700, "y2": 650} (smooth mouse drag for drawing shapes in Paint, moving sliders, or drag-and-drop; after dragging, call look or done — do NOT click the shape tool again!)
 - {"action": "type", "id": 2, "value": "text"}   (type into UIA element id; omit id to type into focused input)
+- {"action": "copy_text", "text": "..."}           (put exact text onto Windows clipboard cleanly — use when copying a specific section like description/paragraph/quote/code instead of Ctrl+A whole page!)
+- {"action": "copy_image", "path": "C:\\...\\img.png"} (or {"action":"copy_image","x1":0,"y1":0,"x2":400,"y2":300} — copy local image file or screen region to clipboard)
+- {"action": "file_op", "op": "list", "path": "C:\\..."} (fast file/folder ops: list | exists | mkdir | rename | move | copy | read_text | write_text; pass dest/content as needed)
 - {"action": "hotkey", "value": "{Enter}"}       (send key: {Enter}, ^l, ^t, !{Left}, !{F4}, etc.)
 - {"action": "scroll", "value": "down", "count": 3} (scroll up/down; optional count 1-10)
 - {"action": "look", "target": "window"}         (request a screenshot ONLY when UIA names are missing/unclear)
 - {"action": "done", "summary": "Done"}          (when goal is complete or impossible)
-- {"actions": [<2-4 sequential actions>]}        (batch obvious consecutive steps)
+- {"actions": [<2-4 sequential actions>]}        (PREFERRED whenever next 2-4 steps are obvious — saves round-trips!)
 Rules:
+- ALWAYS batch obvious consecutive steps into {"actions": [...]} instead of returning 1 tiny step at a time! Examples:
+  * Searching a site: {"actions":[{"action":"open_url","url":"https://www.youtube.com/results?search_query=python","browser":"msedge"},{"action":"wait","seconds":2}]} — NEVER waste separate calls on open_app msedge -> open_url youtube -> hotkey / -> type!
+  * Typing in a box: {"actions":[{"action":"type","id":2,"value":"text"},{"action":"hotkey","value":"{Enter}"}]}
+  * Copying to another app: {"actions":[{"action":"hotkey","value":"^c"},{"action":"open_app","name":"excel"},{"action":"wait","seconds":2}]}
+- Only return a single action when the next step truly depends on seeing new screen controls/IDs.
 - Use Recent turns to resolve follow-ups like "10% niche karo" (volume), "thoda aur bada karo" (window resize scale 1.15), "usko band karo" (last app/tab), or "ek aur baar".
 - NEVER return "done" immediately just because a similar goal appears in Recent turns — always execute the user's new request unless the current Active window/Controls already prove it is open right now.
 - For volume requests ("5% badhao", "10% kam", "70% kar do"), ALWAYS use the "volume" tool — NEVER invent nircmd.exe, ms-settings, or web searches.
 - To click a search result link on a webpage, pick a Hyperlink control (or use open_url) — NEVER click a browser TabItem matching the page already open.
 - NEVER guess fake .exe names or unrelated websites (anti-guessing). If a tool returns an error, read the reason and adapt or stop with "done".
+- NEVER use ^a (Ctrl+A) + ^c to copy a specific section (description, paragraph, email body, code, quote) — that grabs menus/comments/ads too! Expand collapsed sections (e.g. "...more" / "Show more") first, then put ONLY the requested text into the clipboard using {"action": "copy_text", "text": "..."}.
 - Never repeat the same click on a control that already succeeded.
+- After selecting a shape/drawing tool (e.g. Rectangle, Oval, Line, Brush), immediately call "drag" inside the visible canvas area (avoid toolbars/borders; use "look" if unsure). To draw another shape inside an existing shape, click empty canvas space first to commit the previous shape.
 - For ordinal targets like "first/second/third video", count visible items carefully or use "look".
 """
 
@@ -85,7 +112,7 @@ def _call_openai_compat(
             "model": model,
             "messages": messages,
             "temperature": 0.1,
-            "max_tokens": 280,
+            "max_tokens": 600,
         },
         headers=headers,
         timeout=30,
@@ -100,7 +127,7 @@ def _call_gemini(
     model: str,
     prompt_text: str,
     image_b64: Optional[str] = None,
-    timeout: int = 30,
+    timeout: int = 10,
 ) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     parts: List[Dict[str, object]] = [{"text": f"{SYSTEM_PROMPT}\n\n{prompt_text}"}]
@@ -108,7 +135,10 @@ def _call_gemini(
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": image_b64}})
     resp = _HTTP_SESSION.post(
         url,
-        json={"contents": [{"parts": parts}]},
+        json={
+            "contents": [{"parts": parts}],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600},
+        },
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         timeout=timeout,
     )
@@ -268,14 +298,58 @@ def _call_agy_cli(prompt_text: str) -> str:
 
 
 def _parse_step_json(raw: str) -> List[Dict[str, object]]:
-    m = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not m:
-        return [{"action": "done", "summary": raw[:60]}]
-    parsed = json.loads(m.group(0))
-    if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
-        batch = [a for a in parsed["actions"] if isinstance(a, dict)]
-        return batch or [{"action": "done", "summary": "Done"}]
-    return [parsed]
+    cleaned = (raw or "").strip()
+    m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
+                batch = [a for a in parsed["actions"] if isinstance(a, dict) and "action" in a]
+                if batch:
+                    return batch
+            if isinstance(parsed, dict) and "action" in parsed:
+                return [parsed]
+        except json.JSONDecodeError:
+            pass
+
+    # Rescue any complete {"action": ...} objects from truncated JSON batches
+    rescued: List[Dict[str, object]] = []
+    dec = json.JSONDecoder()
+    idx = 0
+    while idx < len(cleaned):
+        pos = cleaned.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = dec.raw_decode(cleaned, pos)
+            if isinstance(obj, dict) and "action" in obj:
+                rescued.append(obj)
+            idx = end
+        except json.JSONDecodeError:
+            idx = pos + 1
+    if rescued:
+        return rescued
+    if "{" in cleaned:
+        # Truncated JSON with no complete action: take a fresh look instead of falsely ending with 'done'
+        return [{"action": "look", "target": "window"}]
+    return [{"action": "done", "summary": cleaned[:80] or "Done"}]
+
+
+def _set_clipboard_text(text: str) -> tuple[bool, str]:
+    """Copy exact Unicode text directly onto the Windows clipboard (thread-safe)."""
+    try:
+        proc = subprocess.run(
+            ["clip.exe"],
+            input=text.encode("utf-16-le"),
+            timeout=3,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            return True, f"Copied {len(text)} chars"
+        return False, f"clip.exe exited {proc.returncode}"
+    except Exception as exc:
+        return False, str(exc)[:80]
 
 
 def _strong_model_for(vendor: str, current_model: str) -> str:
@@ -323,29 +397,32 @@ def _ask_model(
                 vault,
                 prompt_text,
                 image_b64=image_b64,
-                timeout=8 if is_escalated else 30,
+                timeout=8 if is_escalated else 10,
             )
         except requests.Timeout:
             if is_escalated:
-                return _ask_model_once(settings, vault, prompt_text, image_b64=image_b64, timeout=30)
+                return _ask_model_once(settings, vault, prompt_text, image_b64=image_b64, timeout=10)
             if attempt < 2:
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(0.5 * (attempt + 1))
                 continue
             raise
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else 0
-            if is_escalated and status in (400, 404, 429):
-                # Fallback to configured fast model if strong model isn't enabled or hits rate limit (429)
-                return _ask_model_once(settings, vault, prompt_text, image_b64=image_b64, timeout=30)
+            if is_escalated and status in (400, 404, 429, 500, 502, 503, 504):
+                # Fallback to configured fast model if strong model fails, rate-limits, or errors
+                return _ask_model_once(settings, vault, prompt_text, image_b64=image_b64, timeout=10)
             if status in retry_codes and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise
         except urllib.error.HTTPError as exc:
+            if is_escalated and exc.code in (400, 404, 429, 500, 502, 503, 504):
+                return _ask_model_once(settings, vault, prompt_text, image_b64=image_b64, timeout=10)
             if exc.code in retry_codes and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise
+    return _ask_model_once(settings, vault, prompt_text, image_b64=image_b64, timeout=10)
 
 
 def _ask_model_once(
@@ -353,7 +430,7 @@ def _ask_model_once(
     vault: KeyVault,
     prompt_text: str,
     image_b64: Optional[str] = None,
-    timeout: int = 30,
+    timeout: int = 10,
 ) -> Dict[str, object]:
     spec = provider_for(settings.provider)
     vendor = spec.vendor
@@ -602,12 +679,21 @@ def run_goal_loop(
         snap = scan_foreground_ui(max_elements=120)
         see_ms = round((time.perf_counter() - t_see0) * 1000, 1)
 
+        fg_rect = None
+        try:
+            import ctypes.wintypes as wt
+            r_fg = wt.RECT()
+            fg_hwnd = _get_foreground_hwnd()
+            if fg_hwnd and ctypes.windll.user32.GetWindowRect(fg_hwnd, ctypes.byref(r_fg)):
+                fg_rect = [r_fg.left, r_fg.top, r_fg.right, r_fg.bottom]
+        except Exception:
+            pass
         recent_block = "\n".join(f"  {i}. {t}" for i, t in enumerate(_RECENT_TURNS, 1)) or "  (none)"
         prompt_text = (
-            f"Goal: {goal}\n"
-            f"Recent turns:\n{recent_block}\n"
-            f"Steps so far: {steps_done}\n"
-            f"Active window: {snap.get('window_title')}\n"
+            f"Goal (NEW request — execute this fresh, NEVER skip with 'done' based on past history): {goal}\n"
+            f"Past turns (ONLY for resolving pronouns like 'it', 'usko', '10% niche'):\n{recent_block}\n"
+            f"Steps so far in THIS run: {steps_done}\n"
+            f"Active window: {snap.get('window_title')} (rect={fg_rect})\n"
             f"Open windows: {[w['title'] for w in snap.get('open_windows', [])]}\n"
             f"Controls: {json.dumps(snap.get('elements', [])[:90], ensure_ascii=False)}"
         )
@@ -675,6 +761,38 @@ def run_goal_loop(
                 if task_record is not None:
                     task_record.steps.append(
                         StepRecord(id=uuid.uuid4().hex, line="volume", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
+                    )
+                continue
+
+            if action == "system":
+                op = str(step.get("op") or "").lower().strip()
+                if eff_mode in ("dry-run", "guide"):
+                    desc = f"[{eff_mode}] system {op}"
+                    on_status(desc)
+                    steps_done.append(desc)
+                    continue
+                t_act0 = time.perf_counter()
+                if op == "brightness":
+                    if step.get("percent") is not None:
+                        ok, msg = set_brightness(int(step["percent"]))
+                    elif step.get("delta") is not None:
+                        ok, msg = adjust_brightness(int(step["delta"]))
+                    else:
+                        ok, msg = False, "Use percent (0-100) or delta (+/-N) for brightness."
+                elif op in ("wifi", "wi-fi", "bluetooth"):
+                    ok, msg = toggle_radio(op, str(step.get("state") or "open"))
+                elif op == "media":
+                    ok, msg = media_control(str(step.get("cmd") or "play_pause"))
+                elif op == "battery":
+                    ok, msg = get_battery_status()
+                else:
+                    ok, msg = False, f"Unknown system op '{op}'. Use brightness, wifi, bluetooth, media, or battery. {VALID_TOOLS_HINT}"
+                act_ms = round((time.perf_counter() - t_act0) * 1000, 1)
+                on_status(f"Step {round_idx}: {msg}")
+                steps_done.append(f"system({op}) -> {msg}" if ok else f"system({op}) -> ERROR: {msg}")
+                if task_record is not None:
+                    task_record.steps.append(
+                        StepRecord(id=uuid.uuid4().hex, line=f"system {op}", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
                     )
                 continue
 
@@ -897,6 +1015,103 @@ def run_goal_loop(
                     )
                 continue
 
+            if action == "click_xy":
+                from engine.tools_extra import click_at_xy
+
+                if eff_mode in ("dry-run", "guide"):
+                    desc = f"[{eff_mode}] click_xy ({step.get('x')},{step.get('y')})"
+                    on_status(desc)
+                    steps_done.append(desc)
+                    continue
+                try:
+                    cx = int(float(step.get("x")))
+                    cy = int(float(step.get("y")))
+                except (TypeError, ValueError):
+                    steps_done.append(f"click_xy -> ERROR: requires integer x, y. {VALID_TOOLS_HINT}")
+                    continue
+                kind = str(step.get("kind") or "click").lower()
+                if eff_mode == "drive":
+                    on_cursor(cx, cy)
+                    if _sleep_or_halt(0.1):
+                        return "Stopped by Esc×2"
+                t_act0 = time.perf_counter()
+                ok, msg = click_at_xy(cx, cy, kind)
+                act_ms = round((time.perf_counter() - t_act0) * 1000, 1)
+                steps_done.append(f"click_xy({cx},{cy}) -> {msg if ok else 'ERROR: ' + msg}")
+                on_status(msg)
+                if task_record is not None:
+                    task_record.steps.append(
+                        StepRecord(id=uuid.uuid4().hex, line=f"click_xy {cx},{cy}", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
+                    )
+                continue
+
+            if action == "copy_image":
+                from engine.tools_extra import copy_image_to_clipboard
+
+                p = str(step.get("path") or "").strip()
+                reg = None
+                if not p and all(step.get(k) is not None for k in ("x1", "y1", "x2", "y2")):
+                    reg = (int(float(step["x1"])), int(float(step["y1"])), int(float(step["x2"])), int(float(step["y2"])))
+                if eff_mode in ("dry-run", "guide"):
+                    desc = f"[{eff_mode}] copy_image {p or reg}"
+                    on_status(desc)
+                    steps_done.append(desc)
+                    continue
+                t_act0 = time.perf_counter()
+                ok, msg = copy_image_to_clipboard(path=p, region=reg)
+                act_ms = round((time.perf_counter() - t_act0) * 1000, 1)
+                steps_done.append(f"copy_image -> {msg if ok else 'ERROR: ' + msg}")
+                on_status(msg)
+                if task_record is not None:
+                    task_record.steps.append(
+                        StepRecord(id=uuid.uuid4().hex, line="copy_image", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
+                    )
+                continue
+
+            if action == "file_op":
+                from engine.tools_extra import run_file_op
+
+                op = str(step.get("op") or "").strip()
+                p = str(step.get("path") or "").strip()
+                if eff_mode in ("dry-run", "guide") and op.lower() not in ("list", "exists", "read_text"):
+                    desc = f"[{eff_mode}] file_op {op} {p}"
+                    on_status(desc)
+                    steps_done.append(desc)
+                    continue
+                t_act0 = time.perf_counter()
+                res = run_file_op(op=op, path=p, dest=str(step.get("dest") or ""), content=str(step.get("content") or ""))
+                act_ms = round((time.perf_counter() - t_act0) * 1000, 1)
+                ok = bool(res.get("ok"))
+                msg = str(res.get("message") or res.get("error") or (f"{res.get('count')} items" if "count" in res else res))[:100]
+                steps_done.append(f"file_op({op}, {p}) -> {msg if ok else 'ERROR: ' + msg}")
+                on_status(msg)
+                if task_record is not None:
+                    task_record.steps.append(
+                        StepRecord(id=uuid.uuid4().hex, line=f"file_op {op} {p}", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
+                    )
+                continue
+
+            if action == "copy_text":
+                txt = str(step.get("text") if step.get("text") is not None else step.get("value") or "")
+                if not txt:
+                    steps_done.append(f"copy_text -> ERROR: 'text' cannot be empty. {VALID_TOOLS_HINT}")
+                    continue
+                if eff_mode in ("dry-run", "guide"):
+                    desc = f"[{eff_mode}] copy_text ({len(txt)} chars)"
+                    on_status(desc)
+                    steps_done.append(desc)
+                    continue
+                t_act0 = time.perf_counter()
+                ok, msg = _set_clipboard_text(txt)
+                act_ms = round((time.perf_counter() - t_act0) * 1000, 1)
+                steps_done.append(f"copy_text ({len(txt)} chars) -> {msg if ok else 'ERROR: ' + msg}")
+                on_status(msg)
+                if task_record is not None:
+                    task_record.steps.append(
+                        StepRecord(id=uuid.uuid4().hex, line=f"copy_text ({len(txt)} chars)", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
+                    )
+                continue
+
             if action == "look":
                 t_act0 = time.perf_counter()
                 shot = capture_on_demand(target=str(step.get("target") or "window"))
@@ -911,6 +1126,42 @@ def run_goal_loop(
                         StepRecord(id=uuid.uuid4().hex, line="look", text="captured" if shot.get("ok") else str(shot.get("error")), ok=bool(shot.get("ok")), see=see_ms, think=think_ms, act=act_ms)
                     )
                 break
+
+            if action == "drag":
+                if eff_mode in ("dry-run", "guide"):
+                    desc = f"[{eff_mode}] drag ({step.get('x1')},{step.get('y1')})->({step.get('x2')},{step.get('y2')})"
+                    on_status(desc)
+                    steps_done.append(desc)
+                    continue
+                try:
+                    x1 = int(float(step.get("x1") if step.get("x1") is not None else step.get("x")))
+                    y1 = int(float(step.get("y1") if step.get("y1") is not None else step.get("y")))
+                    x2 = int(float(step.get("x2")))
+                    y2 = int(float(step.get("y2")))
+                except (TypeError, ValueError):
+                    steps_done.append(f"drag -> ERROR: drag requires integer x1, y1, x2, y2. {VALID_TOOLS_HINT}")
+                    continue
+                if eff_mode == "drive":
+                    on_cursor(x1, y1)
+                    if _sleep_or_halt(0.15):
+                        return "Stopped by Esc×2"
+                t_act0 = time.perf_counter()
+                res = act_on_element(action="drag", x=x1, y=y1, value=f"{x2},{y2}")
+                act_ms = round((time.perf_counter() - t_act0) * 1000, 1)
+                if eff_mode == "drive":
+                    on_cursor(x2, y2)
+                ok = bool(res.get("ok"))
+                msg = str(res.get("method") or res.get("error") or "")
+                on_status(f"Step {round_idx}: {msg}")
+                steps_done.append(f"drag({x1},{y1}->{x2},{y2}) -> {msg}" if ok else f"drag -> ERROR: {msg}")
+                if task_record is not None:
+                    task_record.steps.append(
+                        StepRecord(id=uuid.uuid4().hex, line=f"drag {x1},{y1}->{x2},{y2}", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
+                    )
+                scroll_streak = 0
+                click_repeat_streak = 0
+                last_click_sig = None
+                continue
 
             el_id = step.get("id")
             el_int = int(el_id) if el_id is not None and int(el_id) > 0 else None
@@ -1005,7 +1256,12 @@ def run_goal_loop(
                     target_sig = f"click:{(info.name if info else str(el_int or val)).lower().strip()}"
                     if target_sig == last_click_sig:
                         click_repeat_streak += 1
-                        if click_repeat_streak >= 2:
+                        if click_repeat_streak == 2:
+                            steps_done.append(
+                                f"click({info.name if info else val}) -> SKIPPED: already clicked. Do NOT repeat; proceed to next step (e.g. drag, type, look, or done)."
+                            )
+                            continue
+                        if click_repeat_streak >= 3:
                             msg = f"Done (stopped repeat click on {info.name if info else val})"
                             if task_record is not None:
                                 task_record.steps.append(
@@ -1051,10 +1307,11 @@ def run_goal_loop(
             pos = res.get("pos")
             if eff_mode == "drive" and info is None and isinstance(pos, list) and len(pos) == 2:
                 on_cursor(int(pos[0]), int(pos[1]))
+            step_label = info.name if (info and info.name) else (el_int or val)
             if res.get("ok"):
-                steps_done.append(f"{action}({el_int or val}) -> OK ({res.get('method')}){verify_note}")
+                steps_done.append(f"{action}({step_label}) -> OK ({res.get('method')}){verify_note}")
             else:
-                steps_done.append(f"{action}({el_int or val}) -> ERROR: {res.get('error')}. {VALID_TOOLS_HINT}")
+                steps_done.append(f"{action}({step_label}) -> ERROR: {res.get('error')}. {VALID_TOOLS_HINT}")
             if task_record is not None:
                 task_record.steps.append(
                     StepRecord(
