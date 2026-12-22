@@ -46,7 +46,7 @@ def clear_recent_turns() -> None:
     """Clear short RAM turn memory so a stopped/killed task never leaks into the next task."""
     _RECENT_TURNS.clear()
 
-VALID_TOOLS_HINT = "Valid tools: click, click_xy, double_click, right_click, drag, type, copy_text, copy_image, file_op, hotkey, scroll, volume, system, open_url, open_app, window, wait, look, done."
+VALID_TOOLS_HINT = "Valid tools: click, click_xy, double_click, right_click, drag, type, copy_text, read_clipboard, copy_image, file_op, hotkey, scroll, volume, system, open_url, open_app, window, wait, look, done."
 
 
 SYSTEM_PROMPT = """You are ItsYour, a fast Windows desktop automation brain (inspired by OsmoDive).
@@ -71,6 +71,7 @@ Respond with ONLY ONE JSON object on a single line — no markdown, no extra tex
 - {"action": "drag", "x1": 400, "y1": 350, "x2": 700, "y2": 650} (smooth mouse drag for drawing shapes in Paint, moving sliders, or drag-and-drop; after dragging, call look or done — do NOT click the shape tool again!)
 - {"action": "type", "id": 2, "value": "text"}   (type into UIA element id; omit id to type into focused input)
 - {"action": "copy_text", "text": "..."}           (put exact text onto Windows clipboard cleanly — use when copying a specific section like description/paragraph/quote/code instead of Ctrl+A whole page!)
+- {"action": "read_clipboard"}                     (read current Windows clipboard text to verify what was copied)
 - {"action": "copy_image", "path": "C:\\...\\img.png"} (or {"action":"copy_image","x1":0,"y1":0,"x2":400,"y2":300} — copy local image file or screen region to clipboard)
 - {"action": "file_op", "op": "list", "path": "C:\\..."} (fast file/folder ops: list | exists | mkdir | rename | move | copy | read_text | write_text; pass dest/content as needed)
 - {"action": "hotkey", "value": "{Enter}"}       (send key: {Enter}, ^l, ^t, !{Left}, !{F4}, etc.)
@@ -1088,6 +1089,28 @@ def run_goal_loop(
                 if task_record is not None:
                     task_record.steps.append(
                         StepRecord(id=uuid.uuid4().hex, line=f"file_op {op} {p}", text=msg, ok=ok, see=see_ms, think=think_ms, act=act_ms)
+                    )
+                continue
+
+            if action == "read_clipboard":
+                t_act0 = time.perf_counter()
+                try:
+                    clip_txt = subprocess.check_output(
+                        ["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw"],
+                        text=True,
+                        encoding="utf-8",
+                        timeout=3,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )[:2000]
+                    ok, msg = True, clip_txt
+                except Exception as exc:
+                    ok, msg = False, str(exc)[:80]
+                act_ms = round((time.perf_counter() - t_act0) * 1000, 1)
+                steps_done.append(f"read_clipboard -> {msg if ok else 'ERROR: ' + msg}")
+                on_status(f"Clipboard ({len(msg)} chars)" if ok else f"Clipboard err: {msg}")
+                if task_record is not None:
+                    task_record.steps.append(
+                        StepRecord(id=uuid.uuid4().hex, line="read_clipboard", text=msg[:100], ok=ok, see=see_ms, think=think_ms, act=act_ms)
                     )
                 continue
 

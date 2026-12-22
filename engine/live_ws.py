@@ -305,12 +305,21 @@ def _tool_declarations() -> List[Dict[str, Any]]:
         {
             "name": "window",
             "behavior": "NON_BLOCKING",
-            "description": "Control an open window: focus | minimize | maximize | close | snap_left | snap_right.",
+            "description": "Control an open window: focus | minimize | maximize | close | snap_left | snap_right | resize | move | center | pin | unpin.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "op": {"type": "STRING"},
                     "name": {"type": "STRING", "description": "Partial window title"},
+                    "w": {"type": "INTEGER"},
+                    "h": {"type": "INTEGER"},
+                    "dw": {"type": "INTEGER"},
+                    "dh": {"type": "INTEGER"},
+                    "scale": {"type": "NUMBER"},
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                    "dx": {"type": "INTEGER"},
+                    "dy": {"type": "INTEGER"},
                 },
                 "required": ["op"],
             },
@@ -469,36 +478,93 @@ def _execute_tool(name: str, args: Dict[str, Any], mode: str, confirm_risky: boo
         ), None
 
     if name == "window":
+        import ctypes.wintypes as wt
         import uiautomation as auto
 
         op = str(args.get("op") or "focus").lower()
+        valid_ops = ("focus", "minimize", "maximize", "close", "snap_left", "snap_right", "resize", "move", "center", "pin", "unpin")
+        if op not in valid_ops:
+            return {"ok": False, "error": f"Unknown window op '{op}'. Use {', '.join(valid_ops)}"}, None
         needle = str(args.get("name") or "").strip().lower()
-        wins = list_open_windows(limit=25)
-        match = next((w for w in wins if needle and needle in str(w["title"]).lower()), None)
-        if not needle:
-            match = {"title": ""}
-        if match is None:
-            return {"ok": False, "error": f"Window '{needle}' not found"}, None
+        u32 = ctypes.windll.user32
+
+        def _work_area() -> tuple[int, int, int, int]:
+            rect = wt.RECT()
+            u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
+            return rect.left, rect.top, max(320, rect.right - rect.left), max(240, rect.bottom - rect.top)
+
+        ok, msg = False, f"Window '{needle}' not found"
         with auto.UIAutomationInitializerInThread():
-            ctrl = auto.GetForegroundControl() if not needle else None
-            if needle:
-                for ch in auto.GetRootControl().GetChildren():
-                    if needle in (ch.Name or "").lower():
-                        ctrl = ch
-                        break
-            if ctrl is None:
-                return {"ok": False, "error": "Window control unavailable"}, None
-            if op == "focus":
-                ctrl.SetActive()
-            elif op == "minimize":
-                ctrl.Minimize()
-            elif op == "maximize":
-                ctrl.Maximize()
-            elif op == "close":
-                ctrl.SendKeys("!{F4}", waitTime=0.05)
-            else:
-                return {"ok": False, "error": f"Unsupported window op '{op}'"}, None
-        return {"ok": True, "message": f"Window {op} done"}, None
+            for child in auto.GetRootControl().GetChildren():
+                title = (child.Name or "").strip()
+                low = title.lower()
+                if not title or low == "itsyour":
+                    continue
+                if not needle or needle in low:
+                    hwnd = int(child.NativeWindowHandle or 0)
+                    if op == "focus":
+                        if hwnd:
+                            u32.ShowWindow(hwnd, 9)
+                            u32.SetForegroundWindow(hwnd)
+                        else:
+                            child.SetActive()
+                        ok, msg = True, f"Focused '{title}'"
+                    elif op == "minimize" and hwnd:
+                        u32.ShowWindow(hwnd, 6)
+                        ok, msg = True, f"Minimized '{title}'"
+                    elif op == "maximize" and hwnd:
+                        u32.ShowWindow(hwnd, 3)
+                        ok, msg = True, f"Maximized '{title}'"
+                    elif op == "close" and hwnd:
+                        u32.PostMessageW(hwnd, 0x0010, 0, 0)
+                        ok, msg = True, f"Closed '{title}'"
+                    elif op == "pin" and hwnd:
+                        u32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+                        ok, msg = True, f"Pinned '{title}' on top"
+                    elif op == "unpin" and hwnd:
+                        u32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+                        ok, msg = True, f"Unpinned '{title}'"
+                    elif op in ("snap_left", "snap_right", "resize", "move", "center") and hwnd:
+                        wx, wy, ww, wh = _work_area()
+                        cur_rect = wt.RECT()
+                        u32.GetWindowRect(hwnd, ctypes.byref(cur_rect))
+                        cw = max(240, cur_rect.right - cur_rect.left)
+                        ch = max(180, cur_rect.bottom - cur_rect.top)
+                        cx, cy = cur_rect.left, cur_rect.top
+                        if op == "snap_left":
+                            tx, ty, tw, th = wx, wy, ww // 2, wh
+                        elif op == "snap_right":
+                            tx, ty, tw, th = wx + ww // 2, wy, ww - (ww // 2), wh
+                        elif op == "center":
+                            tw, th = min(cw, ww), min(ch, wh)
+                            tx, ty = wx + (ww - tw) // 2, wy + (wh - th) // 2
+                        elif op == "move":
+                            tw, th = cw, ch
+                            tx = int(args["x"]) if args.get("x") is not None else cx + int(args.get("dx") or 0)
+                            ty = int(args["y"]) if args.get("y") is not None else cy + int(args.get("dy") or 0)
+                            tx = max(wx, min(wx + ww - 80, tx))
+                            ty = max(wy, min(wy + wh - 60, ty))
+                        else:
+                            if args.get("scale") is not None:
+                                sc_f = max(0.4, min(2.5, float(args["scale"])))
+                                tw, th = int(round(cw * sc_f)), int(round(ch * sc_f))
+                            elif args.get("dw") is not None or args.get("dh") is not None:
+                                tw, th = cw + int(args.get("dw") or 0), ch + int(args.get("dh") or 0)
+                            else:
+                                tw = int(args.get("w") or cw)
+                                th = int(args.get("h") or ch)
+                            tw = max(240, min(ww, tw))
+                            th = max(180, min(wh, th))
+                            tx = int(args["x"]) if args.get("x") is not None else cx
+                            ty = int(args["y"]) if args.get("y") is not None else cy
+                            tx = max(wx, min(wx + ww - tw, tx))
+                            ty = max(wy, min(wy + wh - th, ty))
+                        u32.ShowWindow(hwnd, 9)
+                        u32.SetWindowPos(hwnd, 0, tx, ty, tw, th, 0x0004 | 0x0040)
+                        u32.SetForegroundWindow(hwnd)
+                        ok, msg = True, f"{op} '{title}' ({tw}x{th} at {tx},{ty})"
+                    break
+        return {"ok": ok, "message": msg}, None
 
     if name == "click":
         eid = int(args.get("id") or 0)
